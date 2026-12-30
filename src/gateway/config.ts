@@ -80,6 +80,7 @@ export interface GatewayConfig {
   port: number;
   databaseUrl: string;
   allowedOrigin: string | null;
+  initialSetupToken: string | null;
   sessionHmacSecret: string;
   sessionTtlHours: number;
   smtpConfigured: boolean;
@@ -122,6 +123,7 @@ export function loadGatewayConfig(env: Record<string, string | undefined>): Gate
     throw new Error('Startup aborted: SESSION_TTL_HOURS must be between 1 and 168.');
   }
 
+  const initialSetupToken = env.INITIAL_SETUP_TOKEN?.trim() || null;
   const sessionHmacSecret =
     env.SESSION_HMAC_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
@@ -134,6 +136,7 @@ export function loadGatewayConfig(env: Record<string, string | undefined>): Gate
     port,
     databaseUrl,
     allowedOrigin: allowedOriginRaw || null,
+    initialSetupToken,
     sessionHmacSecret,
     sessionTtlHours,
     smtpConfigured: Boolean(smtpHost && smtpFrom && Number.isInteger(smtpPort) && smtpPort > 0),

@@ -1,5 +1,8 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { generateOpaqueToken, hashPassword, hashToken, verifyPassword, verifyTokenHash } from './crypto';
+import { buildExposureGraph } from './graph';
+import { runPassiveDomainAudit, type PassiveFindingCandidate } from './passiveDomainAudit';
+import { buildRankedReport, renderReportMarkdown } from './report';
 import type { GatewayStore } from './store';
 import type { PublicUser, TargetRecord, TargetView, UserRecord } from './types';
 import { normalizeEmail, validateAndNormalizeTarget } from './validation';
@@ -17,14 +20,20 @@ import {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_LOGIN_ATTEMPTS_PER_WINDOW = 10;
+const MAX_LOGIN_ATTEMPTS_PER_EMAIL = 20;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const CHALLENGE_RESEND_COOLDOWN_MS = 60 * 1000;
+const MAX_CHALLENGES_PER_HOUR = 5;
 
 export interface GatewayAppOptions {
   store: GatewayStore;
   hmacSecret: string;
+  initialSetupToken?: string | null;
   sessionTtlHours?: number;
   allowedOrigin?: string | null;
+  storageMode?: 'postgres' | 'local-dev';
   verificationProviders?: VerificationProviders;
+  passiveDomainAuditor?: (domain: string) => Promise<PassiveFindingCandidate[]>;
   now?: () => Date;
 }
 
@@ -71,11 +80,15 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
   const {
     store,
     hmacSecret,
+    initialSetupToken = null,
     sessionTtlHours = 12,
     allowedOrigin = null,
+    storageMode = 'postgres',
     verificationProviders = defaultVerificationProviders,
+    passiveDomainAuditor = runPassiveDomainAudit,
     now = () => new Date(),
   } = options;
+  const initialSetupTokenHash = initialSetupToken ? hashToken(initialSetupToken, hmacSecret) : null;
 
   const app = express();
   app.disable('x-powered-by');
@@ -101,21 +114,27 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
     next();
   });
 
-  // In-memory login attempt rate limiter (per IP + email).
+  // In-memory login attempt rate limiter (per IP+email AND global per email).
   const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-  function checkLoginRateLimit(key: string): boolean {
+  function checkRateLimit(key: string, maxAttempts: number): boolean {
     const currentMs = now().getTime();
     const entry = loginAttempts.get(key);
     if (!entry || entry.resetAt <= currentMs) {
       loginAttempts.set(key, { count: 1, resetAt: currentMs + LOGIN_WINDOW_MS });
       return true;
     }
-    if (entry.count >= MAX_LOGIN_ATTEMPTS_PER_WINDOW) {
+    if (entry.count >= maxAttempts) {
       return false;
     }
     entry.count += 1;
     return true;
+  }
+
+  function checkLoginRateLimit(ip: string, email: string): boolean {
+    const ipEmailOk = checkRateLimit(`ip_email:${ip}:${email}`, MAX_LOGIN_ATTEMPTS_PER_WINDOW);
+    const emailOk = checkRateLimit(`email:${email}`, MAX_LOGIN_ATTEMPTS_PER_EMAIL);
+    return ipEmailOk && emailOk;
   }
 
   async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
@@ -190,7 +209,11 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
   app.get('/auth/status', async (_req: Request, res: Response, next: NextFunction) => {
     try {
       const count = await store.countUsers();
-      res.status(200).json({ needsInitialSetup: count === 0 });
+      res.status(200).json({
+        needsInitialSetup: count === 0,
+        setupTokenConfigured: Boolean(initialSetupTokenHash),
+        storageMode,
+      });
     } catch (err) {
       next(err);
     }
@@ -200,10 +223,35 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
     try {
       const emailRaw = req.body?.email;
       const passwordRaw = req.body?.password;
+      const setupTokenRaw = req.body?.setupToken;
       if (typeof emailRaw !== 'string' || typeof passwordRaw !== 'string') {
         res.status(400).json({ error: 'Email and password are required.' });
         return;
       }
+
+      const existingUsers = await store.countUsers();
+      if (existingUsers > 0) {
+        res.status(409).json({ error: 'Initial setup has already been completed.' });
+        return;
+      }
+      if (!initialSetupTokenHash) {
+        res.status(503).json({
+          error: 'Initial setup is disabled: set INITIAL_SETUP_TOKEN in .env before claiming the admin account.',
+        });
+        return;
+      }
+      const candidateToken = typeof setupTokenRaw === 'string' ? setupTokenRaw.trim() : '';
+      if (!candidateToken || !verifyTokenHash(candidateToken, initialSetupTokenHash, hmacSecret)) {
+        await store.appendAuditLog({
+          userId: null,
+          action: 'auth.initial_setup_denied',
+          targetId: null,
+          detail: 'invalid_setup_token',
+        });
+        res.status(403).json({ error: 'Invalid or missing one-time setup token.' });
+        return;
+      }
+
       const email = normalizeEmail(emailRaw);
       if (passwordRaw.length < 10) {
         res.status(400).json({ error: 'Password must be at least 10 characters long.' });
@@ -247,8 +295,8 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
         return;
       }
       const email = emailRaw.trim().toLowerCase();
-      const rateKey = `${req.ip || 'unknown'}:${email}`;
-      if (!checkLoginRateLimit(rateKey)) {
+      const ip = req.ip || 'unknown';
+      if (!checkLoginRateLimit(ip, email)) {
         res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
         return;
       }
@@ -274,7 +322,8 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
-      loginAttempts.delete(rateKey);
+      loginAttempts.delete(`ip_email:${ip}:${email}`);
+      loginAttempts.delete(`email:${email}`);
       const token = generateOpaqueToken(32);
       const expiresAt = new Date(now().getTime() + sessionTtlHours * 60 * 60 * 1000);
       await store.createSession({
@@ -383,7 +432,7 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
         userId: req.user!.id,
         action: 'target.created',
         targetId: target.id,
-        detail: `${target.type}:${target.platform ? `${target.platform}:` : ''}${target.value}`,
+        detail: `type:${target.type}`,
       });
       res.status(201).json({ target: toTargetView(target, now()) });
     } catch (err) {
@@ -425,6 +474,24 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       if (!target) return;
 
       const ts = now();
+      const oneHourAgo = new Date(ts.getTime() - 60 * 60 * 1000);
+      const recent = await store.listRecentChallenges(target.id, oneHourAgo);
+      if (recent.length > 0) {
+        const latestMs = recent[0].createdAt.getTime();
+        if (ts.getTime() - latestMs < CHALLENGE_RESEND_COOLDOWN_MS) {
+          res.status(429).json({
+            error: 'Please wait 60 seconds before requesting another verification challenge.',
+          });
+          return;
+        }
+        if (recent.length >= MAX_CHALLENGES_PER_HOUR) {
+          res.status(429).json({
+            error: 'Maximum verification challenges per hour reached for this target. Try again later.',
+          });
+          return;
+        }
+      }
+
       const challengeData = buildChallenge(target, hmacSecret, ts);
 
       if (challengeData.method === 'email_otp') {
@@ -456,6 +523,7 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
         recordName: challengeData.recordName,
         maxAttempts: 5,
         expiresAt: challengeData.expiresAt,
+        createdAt: ts,
       });
 
       await store.appendAuditLog({
@@ -580,13 +648,13 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       });
       if (!target) return;
 
-      const summary = `${target.type}:${target.platform ? `${target.platform}:` : ''}${target.value}`;
+      const targetType = target.type;
       await store.deleteTarget(target.id);
       await store.appendAuditLog({
         userId: req.user!.id,
         action: 'target.deleted',
         targetId: null,
-        detail: `deleted:${summary}`,
+        detail: `deleted_type:${targetType}`,
       });
       res.status(204).end();
     } catch (err) {
@@ -619,11 +687,50 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
           });
           return;
         }
+        if (mode === 'discovery') {
+          const candidates = await passiveDomainAuditor(target.value);
+          const inserted = [];
+          for (const candidate of candidates) {
+            inserted.push(
+              await store.insertFinding({
+                targetId: target.id,
+                type: candidate.type,
+                value: candidate.value,
+                source: candidate.source,
+                confidence: candidate.confidence,
+                severity: candidate.severity,
+                status: candidate.status,
+                platform: candidate.platform,
+              }),
+            );
+          }
+          await store.appendAuditLog({
+            userId: req.user!.id,
+            action: 'scan.passive_domain_completed',
+            targetId: target.id,
+            detail: `findings:${inserted.length}`,
+          });
+          res.status(200).json({
+            mode: 'passive_dns_tls',
+            findingsCount: inserted.length,
+            findings: inserted.map((f) => ({
+              id: f.id,
+              targetId: f.targetId,
+              type: f.type,
+              value: f.value,
+              source: f.source,
+              confidence: f.confidence,
+              severity: f.severity,
+              status: f.status,
+            })),
+            note: 'Ran built-in passive DNS & TLS checks. Deep subdomain/vuln scanning awaits pinned open-asm spec (Phase 3).',
+          });
+          return;
+        }
       }
 
-      // Phase 2 boundary: authorization, ownership, and 30-day verification passed.
-      // Upstream tool adapters are intentionally withheld until pinned specs are approved
-      // for Phase 3 (open-asm) and Phase 4 (user-scanner).
+      // External upstream tool adapters (open-asm vulnerability scan & user-scanner)
+      // remain intentionally withheld until pinned source and API specs are supplied.
       await store.appendAuditLog({
         userId: req.user!.id,
         action: 'scan.adapter_not_configured',
@@ -712,6 +819,22 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
     }
   });
 
+  app.get('/targets/:id/graph', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const target = await loadOwnedTarget(req, res, {
+        requireVerified: true,
+        actionOnDenied: 'graph.read_denied',
+      });
+      if (!target) return;
+
+      const findings = await store.listFindingsByTarget(target.id);
+      const graph = buildExposureGraph(toTargetView(target, now()), findings);
+      res.status(200).json(graph);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/targets/:id/report', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const target = await loadOwnedTarget(req, res, {
@@ -720,24 +843,20 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       });
       if (!target) return;
 
+      const ts = now();
       const findings = await store.listFindingsByTarget(target.id);
-      res.status(200).json({
-        target: toTargetView(target, now()),
-        generatedAt: now().toISOString(),
-        format: 'json',
-        note: 'Ranked remediation steps and Markdown export are scheduled for Phase 6.',
-        findingsCount: findings.length,
-        findings: findings.map((f) => ({
-          id: f.id,
-          type: f.type,
-          value: f.value,
-          source: f.source,
-          confidence: f.confidence,
-          severity: f.severity,
-          status: f.status,
-          platform: f.platform,
-        })),
-      });
+      const report = buildRankedReport(toTargetView(target, ts), findings, ts);
+
+      if (String(req.query.format ?? '').toLowerCase() === 'markdown') {
+        const md = renderReportMarkdown(report);
+        const safeName = target.value.replaceAll(/[^a-z0-9._-]/gi, '_');
+        res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="exposure-report-${safeName}.md"`);
+        res.status(200).send(md);
+        return;
+      }
+
+      res.status(200).json(report);
     } catch (err) {
       next(err);
     }

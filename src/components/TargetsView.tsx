@@ -89,11 +89,17 @@ export function TargetsView({ token, targets, onRefresh, onSelectFindings }: Tar
     setFeedback(null);
     setBusyId(target.id);
     try {
-      await gatewayApi.startScan(token, target.id, {
+      const result = await gatewayApi.startScan(token, target.id, {
         scanMode: mode,
         optInVulnerabilityScan: mode === 'vulnerability',
       });
-      setFeedback({ kind: 'ok', text: 'Scan queued.' });
+      setFeedback({
+        kind: 'ok',
+        text:
+          typeof result.findingsCount === 'number'
+            ? `Passive DNS & TLS scan completed (${result.findingsCount} findings recorded). Open Findings & report to view ranked fixes and the exposure graph.`
+            : 'Scan completed.',
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Scan request rejected.';
       setFeedback({ kind: 'warn', text: msg });

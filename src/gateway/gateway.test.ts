@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { createGatewayApp } from './app';
 import { assertPinsResolved, loadGatewayConfig, validatePins } from './config';
 import { generateId, hashPassword, verifyPassword } from './crypto';
+import { LocalFileGatewayStore } from './fileStore';
+import { buildExposureGraph } from './graph';
+import { analyzeDnsSnapshot, analyzeTlsSnapshot } from './passiveDomainAudit';
+import { buildRankedReport, renderReportMarkdown } from './report';
 import { MemoryGatewayStore } from './store';
 import {
   assertFindingAllowed,
@@ -14,6 +21,7 @@ import { VERIFICATION_TTL_DAYS, VERIFICATION_TTL_MS, type VerificationProviders 
 
 const VALID_DIGEST = `sha256:${'a'.repeat(64)}`;
 const VALID_SHA = 'b'.repeat(40);
+const TEST_SETUP_TOKEN = 'test-one-time-setup-token-123456';
 
 function validPinEnv(overrides: Record<string, string | undefined> = {}): Record<string, string | undefined> {
   return {
@@ -37,7 +45,11 @@ interface TestHarness {
   close: () => Promise<void>;
 }
 
-async function startTestGateway(options?: { enableEmail?: boolean; enableBio?: boolean }): Promise<TestHarness> {
+async function startTestGateway(options?: {
+  enableEmail?: boolean;
+  enableBio?: boolean;
+  setupToken?: string | null;
+}): Promise<TestHarness> {
   const store = new MemoryGatewayStore();
   let currentNow = new Date('2026-12-30T10:00:00.000Z');
   const dnsRecords = new Map<string, string[][]>();
@@ -59,7 +71,28 @@ async function startTestGateway(options?: { enableEmail?: boolean; enableBio?: b
   const app = createGatewayApp({
     store,
     hmacSecret: 'test-hmac-secret-do-not-use-in-prod',
+    initialSetupToken: options?.setupToken === undefined ? TEST_SETUP_TOKEN : options.setupToken,
     verificationProviders: providers,
+    passiveDomainAuditor: async (domain) => [
+      {
+        type: 'dmarc_missing',
+        value: `_dmarc.${domain}`,
+        source: 'gateway:passive_dns',
+        confidence: 'verified',
+        severity: 'high',
+        status: 'open',
+        platform: null,
+      },
+      {
+        type: 'caa_missing',
+        value: domain,
+        source: 'gateway:passive_dns',
+        confidence: 'verified',
+        severity: 'low',
+        status: 'open',
+        platform: null,
+      },
+    ],
     now: () => currentNow,
   });
 
@@ -155,15 +188,33 @@ test('target validation and strict subdomain scope enforcement', () => {
 test('acceptance test: scan on unverified, expired, or another user target returns 403', async () => {
   const gw = await startTestGateway();
   try {
-    // 1. First-run admin setup & lock check.
-    const setup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
+    // 1. First-run admin setup requires one-time token & locks afterward.
+    const setupNoToken = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
       body: { email: 'alice@example.com', password: 'AliceStrongPassword1!' },
+    });
+    assert.equal(setupNoToken.status, 403);
+
+    const setupWrongToken = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
+      body: { email: 'alice@example.com', password: 'AliceStrongPassword1!', setupToken: 'wrong' },
+    });
+    assert.equal(setupWrongToken.status, 403);
+
+    const setup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
+      body: {
+        email: 'alice@example.com',
+        password: 'AliceStrongPassword1!',
+        setupToken: TEST_SETUP_TOKEN,
+      },
     });
     assert.equal(setup.status, 201);
     const aliceToken = String(setup.data.token);
 
     const secondSetup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
-      body: { email: 'intruder@example.com', password: 'IntruderPassword1!' },
+      body: {
+        email: 'intruder@example.com',
+        password: 'IntruderPassword1!',
+        setupToken: TEST_SETUP_TOKEN,
+      },
     });
     assert.equal(secondSetup.status, 409);
 
@@ -288,13 +339,41 @@ test('acceptance test: scan on unverified, expired, or another user target retur
     });
     assert.equal(vulnNoOptIn.status, 400);
 
-    // 9. Alice's verified discovery scan passes scope check -> 501 (Phase 3 adapter withheld).
+    // 9. Alice's verified discovery scan runs built-in passive DNS & TLS audit (200),
+    // while opted-in vulnerability scan remains 501 (Phase 3 open-asm withheld).
     const verifiedScan = await apiJson(gw.baseUrl, 'POST', `/targets/${target.id}/scans`, {
       token: aliceToken,
       body: { scanMode: 'discovery' },
     });
-    assert.equal(verifiedScan.status, 501);
-    assert.equal(verifiedScan.data.code, 'ADAPTER_NOT_CONFIGURED');
+    assert.equal(verifiedScan.status, 200);
+    assert.equal(verifiedScan.data.mode, 'passive_dns_tls');
+    assert.equal(verifiedScan.data.findingsCount, 2);
+
+    // Graph and Markdown report enforce ownership/verification and return real data.
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'GET', `/targets/${target.id}/graph`, { token: bobToken })).status,
+      403,
+    );
+    const graphRes = await apiJson(gw.baseUrl, 'GET', `/targets/${target.id}/graph`, { token: aliceToken });
+    assert.equal(graphRes.status, 200);
+    assert.equal((graphRes.data.nodes as unknown[]).length, 3);
+    assert.equal((graphRes.data.edges as unknown[]).length, 2);
+
+    const mdRes = await fetch(`${gw.baseUrl}/targets/${target.id}/report?format=markdown`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    assert.equal(mdRes.status, 200);
+    assert.ok((mdRes.headers.get('content-type') ?? '').includes('text/markdown'));
+    const mdText = await mdRes.text();
+    assert.ok(mdText.includes('# Exposure Audit Report'));
+    assert.ok(mdText.includes('dmarc_missing'));
+
+    const optInVulnScan = await apiJson(gw.baseUrl, 'POST', `/targets/${target.id}/scans`, {
+      token: aliceToken,
+      body: { scanMode: 'vulnerability', optInVulnerabilityScan: true },
+    });
+    assert.equal(optInVulnScan.status, 501);
+    assert.equal(optInVulnScan.data.code, 'ADAPTER_NOT_CONFIGURED');
 
     // 10. Advance clock past 30-day expiry: old 12h session is expired (401),
     // and with a fresh session Alice's scan on the expired target returns 403!
@@ -342,7 +421,11 @@ test('email OTP never leaks code in HTTP response and username proof stays scope
   const gw = await startTestGateway({ enableEmail: true, enableBio: true });
   try {
     const setup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
-      body: { email: 'owner@example.com', password: 'OwnerStrongPassword1!' },
+      body: {
+        email: 'owner@example.com',
+        password: 'OwnerStrongPassword1!',
+        setupToken: TEST_SETUP_TOKEN,
+      },
     });
     const token = String(setup.data.token);
 
@@ -405,7 +488,11 @@ test('email OTP fails closed with 503 when SMTP is unconfigured', async () => {
   const gw = await startTestGateway({ enableEmail: false, enableBio: false });
   try {
     const setup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
-      body: { email: 'owner@example.com', password: 'OwnerStrongPassword1!' },
+      body: {
+        email: 'owner@example.com',
+        password: 'OwnerStrongPassword1!',
+        setupToken: TEST_SETUP_TOKEN,
+      },
     });
     const token = String(setup.data.token);
     const emailTarget = await apiJson(gw.baseUrl, 'POST', '/targets', {
@@ -423,6 +510,230 @@ test('email OTP fails closed with 503 when SMTP is unconfigured', async () => {
     const userId = (userTarget.data.target as { id: string }).id;
     const bioChallenge = await apiJson(gw.baseUrl, 'POST', `/targets/${userId}/verify/challenge`, { token });
     assert.equal(bioChallenge.status, 501);
+  } finally {
+    await gw.close();
+  }
+});
+
+test('passive DNS/TLS analyzer, ranked report, graph builder, and durable dev store work cleanly', async () => {
+  const dnsFindings = analyzeDnsSnapshot({
+    domain: 'example.com',
+    a: ['93.184.216.34'],
+    aaaa: [],
+    ns: ['ns1.example.com'],
+    mx: [{ exchange: 'mail.example.com', priority: 10 }],
+    txt: ['v=spf1 +all'],
+    dmarcTxt: [],
+    caa: [],
+  });
+  assert.ok(dnsFindings.some((f) => f.type === 'spf_permissive' && f.severity === 'high'));
+  assert.ok(dnsFindings.some((f) => f.type === 'dmarc_missing' && f.severity === 'high'));
+  assert.ok(dnsFindings.some((f) => f.type === 'caa_missing' && f.severity === 'low'));
+
+  const tlsFindings = analyzeTlsSnapshot('example.com', {
+    reachable: true,
+    protocol: 'TLSv1.1',
+    authorized: false,
+    authorizationError: 'CERT_HAS_EXPIRED',
+    validTo: '2026-01-01',
+    daysUntilExpiry: -10,
+    issuer: 'Test CA',
+    error: null,
+  });
+  assert.ok(tlsFindings.some((f) => f.type === 'tls_expired' && f.severity === 'critical'));
+  assert.ok(tlsFindings.some((f) => f.type === 'tls_legacy_protocol' && f.severity === 'high'));
+
+  const targetView = {
+    id: generateId(),
+    ownerId: generateId(),
+    type: 'domain' as const,
+    value: 'example.com',
+    platform: null,
+    verification: {
+      isVerified: true,
+      isExpired: false,
+      status: 'verified' as const,
+      verifiedAt: '2026-12-30T10:00:00.000Z',
+      expiresAt: '2027-01-29T10:00:00.000Z',
+    },
+    createdAt: '2026-12-30T10:00:00.000Z',
+  };
+  const storedFindings = [...dnsFindings, ...tlsFindings].map((f) => ({
+    ...f,
+    id: generateId(),
+    targetId: targetView.id,
+    firstSeen: new Date(),
+    lastSeen: new Date(),
+  }));
+
+  const report = buildRankedReport(targetView, storedFindings);
+  assert.equal(report.findings[0].severity, 'critical');
+  assert.ok(report.findings[0].fixStep.length > 10);
+  const markdown = renderReportMarkdown(report);
+  assert.ok(markdown.includes('| 1 | critical |'));
+
+  const graph = buildExposureGraph(targetView, storedFindings);
+  assert.equal(graph.nodes.length, storedFindings.length + 1);
+  assert.equal(graph.edges.length, storedFindings.length);
+
+  // LocalFileGatewayStore persistence across reload.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-store-'));
+  const tmpFile = path.join(tmpDir, 'gateway.json');
+  try {
+    const storeA = new LocalFileGatewayStore(tmpFile);
+    const user = await storeA.createFirstUserAsAdmin({
+      email: 'persist@example.com',
+      passwordHash: await hashPassword('PersistPassword1!'),
+    });
+    assert.ok(user);
+    await storeA.createTarget({ ownerId: user.id, type: 'domain', value: 'example.com', platform: null });
+
+    const storeB = new LocalFileGatewayStore(tmpFile);
+    assert.equal(await storeB.countUsers(), 1);
+    const reloaded = await storeB.findUserByEmail('persist@example.com');
+    assert.ok(reloaded);
+    const targets = await storeB.listTargetsByOwner(reloaded.id);
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].value, 'example.com');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('first-run setup fails closed with 503 when INITIAL_SETUP_TOKEN is unset', async () => {
+  const gw = await startTestGateway({ setupToken: null });
+  try {
+    const statusRes = await apiJson(gw.baseUrl, 'GET', '/auth/status');
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.data.needsInitialSetup, true);
+    assert.equal(statusRes.data.setupTokenConfigured, false);
+
+    const setupRes = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
+      body: { email: 'admin@example.com', password: 'AdminStrongPassword1!' },
+    });
+    assert.equal(setupRes.status, 503);
+  } finally {
+    await gw.close();
+  }
+});
+
+test('login rate limit, email OTP resend cooldown/hourly cap/expiry, and admin isolation on owner target', async () => {
+  const gw = await startTestGateway({ enableEmail: true });
+  try {
+    // 1. Setup admin (Alice) and owner (Bob).
+    const setup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
+      body: {
+        email: 'alice@example.com',
+        password: 'AliceStrongPassword1!',
+        setupToken: TEST_SETUP_TOKEN,
+      },
+    });
+    const adminToken = String(setup.data.token);
+
+    await apiJson(gw.baseUrl, 'POST', '/auth/users', {
+      token: adminToken,
+      body: { email: 'bob@example.com', password: 'BobStrongPassword1!', role: 'owner' },
+    });
+
+    // 2. Login attempt limit returns 429 on 11th failed attempt.
+    for (let i = 0; i < 10; i += 1) {
+      const attempt = await apiJson(gw.baseUrl, 'POST', '/auth/login', {
+        body: { email: 'bob@example.com', password: 'WrongPassword!' },
+      });
+      assert.equal(attempt.status, 401);
+    }
+    const lockedLogin = await apiJson(gw.baseUrl, 'POST', '/auth/login', {
+      body: { email: 'bob@example.com', password: 'WrongPassword!' },
+    });
+    assert.equal(lockedLogin.status, 429);
+
+    // Advance clock past 15-minute login window -> Bob logs in cleanly.
+    const t0 = new Date('2026-12-30T10:16:00.000Z');
+    gw.setNow(t0);
+    const bobLogin = await apiJson(gw.baseUrl, 'POST', '/auth/login', {
+      body: { email: 'bob@example.com', password: 'BobStrongPassword1!' },
+    });
+    assert.equal(bobLogin.status, 200);
+    const bobToken = String(bobLogin.data.token);
+
+    // 3. Bob creates and verifies an email target; test resend cooldown, expiry, and hourly cap.
+    const bobTargetRes = await apiJson(gw.baseUrl, 'POST', '/targets', {
+      token: bobToken,
+      body: { type: 'email', value: 'bob@example.com' },
+    });
+    const bobTargetId = (bobTargetRes.data.target as { id: string }).id;
+
+    // 1st challenge succeeds; immediate resend is blocked (429 cooldown).
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify/challenge`, { token: bobToken })).status,
+      201,
+    );
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify/challenge`, { token: bobToken })).status,
+      429,
+    );
+
+    // Advance 61s x 4 more -> 5th challenge succeeds, 6th within the hour returns 429!
+    for (let i = 1; i <= 4; i += 1) {
+      gw.setNow(new Date(t0.getTime() + i * 61 * 1000));
+      assert.equal(
+        (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify/challenge`, { token: bobToken })).status,
+        201,
+      );
+    }
+    gw.setNow(new Date(t0.getTime() + 5 * 61 * 1000));
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify/challenge`, { token: bobToken })).status,
+      429,
+    );
+
+    // Advance 16 minutes -> latest challenge code is expired (400).
+    const lastCode = gw.sentOtps[gw.sentOtps.length - 1].code;
+    gw.setNow(new Date(t0.getTime() + 25 * 60 * 1000));
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify`, {
+        token: bobToken,
+        body: { code: lastCode },
+      })).status,
+      400,
+    );
+
+    // Advance past 1h -> new challenge works and verifies Bob's target.
+    gw.setNow(new Date(t0.getTime() + 65 * 60 * 1000));
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify/challenge`, { token: bobToken })).status,
+      201,
+    );
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify`, {
+        token: bobToken,
+        body: { code: gw.sentOtps[gw.sentOtps.length - 1].code },
+      })).status,
+      200,
+    );
+
+    // 4. Admin (Alice) CANNOT read, scan, verify, delete, or view graph/findings/report/jobs of owner (Bob)!
+    const bobJobId = generateId();
+    gw.store.jobs.set(bobJobId, {
+      id: bobJobId,
+      targetId: bobTargetId,
+      tool: 'user_scanner',
+      scanMode: 'identity',
+      status: 'completed',
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      error: null,
+      createdAt: new Date(),
+    });
+
+    assert.equal((await apiJson(gw.baseUrl, 'GET', `/targets/${bobTargetId}`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/scans`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'GET', `/targets/${bobTargetId}/findings`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'GET', `/targets/${bobTargetId}/graph`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'GET', `/targets/${bobTargetId}/report`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'POST', `/targets/${bobTargetId}/verify`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'DELETE', `/targets/${bobTargetId}`, { token: adminToken })).status, 403);
+    assert.equal((await apiJson(gw.baseUrl, 'GET', `/scans/${bobJobId}`, { token: adminToken })).status, 403);
   } finally {
     await gw.close();
   }

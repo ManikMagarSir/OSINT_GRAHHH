@@ -5,7 +5,9 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { createGatewayApp } from './app';
 import { loadGatewayConfig, scanFileForPinPlaceholders } from './config';
+import { createSmtpEmailSender } from './smtp';
 import { PostgresGatewayStore } from './store';
+import { defaultVerificationProviders } from './verification';
 
 async function main(): Promise<void> {
   // Refuse to start if any PIN_REQUIRED placeholder remains in compose or env.
@@ -23,11 +25,28 @@ async function main(): Promise<void> {
   await pool.query('SELECT 1 FROM users LIMIT 1');
 
   const store = new PostgresGatewayStore(pool);
+  const verificationProviders = {
+    ...defaultVerificationProviders,
+    sendEmailOtp:
+      config.smtpConfigured && config.smtpHost && config.smtpFrom
+        ? createSmtpEmailSender({
+            host: config.smtpHost,
+            port: config.smtpPort,
+            user: config.smtpUser,
+            pass: config.smtpPass,
+            from: config.smtpFrom,
+          })
+        : undefined,
+  };
+
   const app = createGatewayApp({
     store,
     hmacSecret: config.sessionHmacSecret,
+    initialSetupToken: config.initialSetupToken,
     sessionTtlHours: config.sessionTtlHours,
     allowedOrigin: config.allowedOrigin,
+    storageMode: 'postgres',
+    verificationProviders,
   });
 
   // Serve the Gateway's own built UI (no separate preview demo).

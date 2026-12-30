@@ -4,7 +4,7 @@ ARG NODE_IMAGE_DIGEST=PIN_REQUIRED_NODE_IMAGE_DIGEST
 FROM node@${NODE_IMAGE_DIGEST} AS builder
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
 COPY tsconfig.json vite.config.ts index.html ./
@@ -20,7 +20,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm install --no-save tsx
 
 COPY --from=builder /app/dist ./dist

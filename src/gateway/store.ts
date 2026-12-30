@@ -40,6 +40,7 @@ export interface CreateChallengeInput {
   recordName: string | null;
   maxAttempts: number;
   expiresAt: Date;
+  createdAt?: Date;
 }
 
 export interface CreateAuditLogInput {
@@ -79,6 +80,7 @@ export interface GatewayStore {
 
   createChallenge(input: CreateChallengeInput): Promise<VerificationChallengeRecord>;
   findLatestActiveChallenge(targetId: string, now: Date): Promise<VerificationChallengeRecord | null>;
+  listRecentChallenges(targetId: string, since: Date): Promise<VerificationChallengeRecord[]>;
   incrementChallengeAttempts(challengeId: string): Promise<number>;
   consumeChallenge(challengeId: string, consumedAt: Date): Promise<void>;
 
@@ -366,10 +368,19 @@ export class PostgresGatewayStore implements GatewayStore {
   async createChallenge(input: CreateChallengeInput): Promise<VerificationChallengeRecord> {
     const id = generateId();
     const res = await this.pool.query(
-      `INSERT INTO verification_challenges (id, target_id, method, token_hash, record_name, max_attempts, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO verification_challenges (id, target_id, method, token_hash, record_name, max_attempts, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::timestamptz, NOW()))
        RETURNING id, target_id, method, token_hash, record_name, attempts, max_attempts, expires_at, consumed_at, created_at`,
-      [id, input.targetId, input.method, input.tokenHash, input.recordName, input.maxAttempts, input.expiresAt],
+      [
+        id,
+        input.targetId,
+        input.method,
+        input.tokenHash,
+        input.recordName,
+        input.maxAttempts,
+        input.expiresAt,
+        input.createdAt ?? null,
+      ],
     );
     return mapChallenge(res.rows[0]);
   }
@@ -387,6 +398,17 @@ export class PostgresGatewayStore implements GatewayStore {
       [targetId, now],
     );
     return res.rows[0] ? mapChallenge(res.rows[0]) : null;
+  }
+
+  async listRecentChallenges(targetId: string, since: Date): Promise<VerificationChallengeRecord[]> {
+    const res = await this.pool.query(
+      `SELECT id, target_id, method, token_hash, record_name, attempts, max_attempts, expires_at, consumed_at, created_at
+       FROM verification_challenges
+       WHERE target_id = $1 AND created_at >= $2
+       ORDER BY created_at DESC`,
+      [targetId, since],
+    );
+    return res.rows.map(mapChallenge);
   }
 
   async incrementChallengeAttempts(challengeId: string): Promise<number> {
@@ -647,7 +669,7 @@ export class MemoryGatewayStore implements GatewayStore {
       maxAttempts: input.maxAttempts,
       expiresAt: input.expiresAt,
       consumedAt: null,
-      createdAt: new Date(),
+      createdAt: input.createdAt ?? new Date(),
     };
     this.challenges.set(record.id, record);
     return record;
@@ -661,6 +683,12 @@ export class MemoryGatewayStore implements GatewayStore {
       .filter((c) => c.targetId === targetId && !c.consumedAt && c.expiresAt.getTime() > now.getTime())
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     return active[0] ?? null;
+  }
+
+  async listRecentChallenges(targetId: string, since: Date): Promise<VerificationChallengeRecord[]> {
+    return Array.from(this.challenges.values())
+      .filter((c) => c.targetId === targetId && c.createdAt.getTime() >= since.getTime())
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }
 
   async incrementChallengeAttempts(challengeId: string): Promise<number> {

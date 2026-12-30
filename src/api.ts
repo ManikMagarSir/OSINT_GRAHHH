@@ -43,27 +43,57 @@ export interface AuditEntry {
   at: string;
 }
 
-export interface FindingItem {
+export interface RankedFinding {
   id: string;
-  targetId: string;
   type: string;
   value: string;
   source: string;
-  firstSeen: string;
-  lastSeen: string;
   confidence: string;
-  severity: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
   status: string;
   platform: string | null;
+  fixStep: string;
+  rank: number;
 }
 
 export interface TargetReport {
   target: TargetView;
   generatedAt: string;
   format: string;
-  note: string;
   findingsCount: number;
-  findings: FindingItem[];
+  summary: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    info: number;
+  };
+  findings: RankedFinding[];
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  sublabel: string;
+  kind: 'target' | 'dns' | 'mail' | 'tls' | 'policy' | 'other';
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
+  status: string;
+  source: string;
+  x: number;
+  y: number;
+}
+
+export interface GraphEdge {
+  id: string;
+  from: string;
+  to: string;
+  label: string;
+}
+
+export interface ExposureGraph {
+  targetId: string;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
 }
 
 export class ApiError extends Error {
@@ -96,7 +126,7 @@ async function request<T>(
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
   } catch {
-    throw new ApiError(0, 'Gateway API is unreachable. Ensure pins are resolved, PostgreSQL is up, and the gateway server is running.');
+    throw new ApiError(0, 'Gateway API is unreachable. Start the gateway server and try again.');
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -107,7 +137,7 @@ async function request<T>(
   if (!contentType.includes('application/json')) {
     throw new ApiError(
       0,
-      'Gateway API is not serving JSON at this origin. Start the gateway server with resolved dependency pins and PostgreSQL.',
+      'Gateway API is not serving JSON at this origin. Run `npm run dev` or `docker compose up -d --build`.',
     );
   }
 
@@ -123,11 +153,16 @@ async function request<T>(
 }
 
 export const gatewayApi = {
-  authStatus: () => request<{ needsInitialSetup: boolean }>('/auth/status'),
-  setupAdmin: (email: string, password: string) =>
+  authStatus: () =>
+    request<{
+      needsInitialSetup: boolean;
+      setupTokenConfigured?: boolean;
+      storageMode?: 'postgres' | 'local-dev';
+    }>('/auth/status'),
+  setupAdmin: (email: string, password: string, setupToken: string) =>
     request<{ token: string; expiresAt: string; user: PublicUser }>('/auth/setup', {
       method: 'POST',
-      body: { email, password },
+      body: { email, password, setupToken },
     }),
   login: (email: string, password: string) =>
     request<{ token: string; expiresAt: string; user: PublicUser }>('/auth/login', {
@@ -168,18 +203,27 @@ export const gatewayApi = {
     id: string,
     input: { scanMode?: 'discovery' | 'vulnerability'; optInVulnerabilityScan?: boolean },
   ) =>
-    request<Record<string, unknown>>(`/targets/${encodeURIComponent(id)}/scans`, {
-      method: 'POST',
-      token,
-      body: input,
-    }),
-  getFindings: (token: string, id: string) =>
-    request<{ targetId: string; findings: FindingItem[] }>(
-      `/targets/${encodeURIComponent(id)}/findings`,
-      { token },
+    request<{ mode?: string; findingsCount?: number; note?: string }>(
+      `/targets/${encodeURIComponent(id)}/scans`,
+      {
+        method: 'POST',
+        token,
+        body: input,
+      },
     ),
   getReport: (token: string, id: string) =>
     request<TargetReport>(`/targets/${encodeURIComponent(id)}/report`, { token }),
+  getReportMarkdown: async (token: string, id: string): Promise<string> => {
+    const res = await fetch(`/targets/${encodeURIComponent(id)}/report?format=markdown`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, `Markdown export failed (${res.status}).`);
+    }
+    return res.text();
+  },
+  getGraph: (token: string, id: string) =>
+    request<ExposureGraph>(`/targets/${encodeURIComponent(id)}/graph`, { token }),
   listAuditLog: (token: string, limit = 100) =>
     request<{ entries: AuditEntry[] }>(`/audit-log?limit=${limit}`, { token }),
 };

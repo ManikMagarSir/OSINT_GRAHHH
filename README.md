@@ -38,31 +38,27 @@ Deploy `open-asm` on a **dedicated VM with no other workloads or secrets**, and 
 - `src/gateway/` — Gateway API (`app.ts`), production server (`server.ts`), config/pin validation (`config.ts`), `scrypt`/HMAC crypto (`crypto.ts`), target/scope/PII validation (`validation.ts`), 30-day verification logic (`verification.ts`), PostgreSQL & test stores (`store.ts`), tests (`gateway.test.ts`)
 - `src/` — Gateway React UI (session bearer tokens held strictly in memory, never `localStorage`)
 
-## Setup (Requires Docker + PostgreSQL)
+## Quick Start
 
-1. Copy `.env.example` to `.env`.
-2. Fill in `POSTGRES_PASSWORD`, `DATABASE_URL`, and optional `SMTP_*` values.
-3. Replace every `PIN_REQUIRED_*` value with an immutable `sha256:<64 hex>` image digest or full 40-char Git commit SHA.
-4. Verify pins:
-   ```bash
-   npx tsx scripts/check-pins.ts
-   ```
-5. Start PostgreSQL and the Gateway:
-   ```bash
-   docker compose up -d --build
-   ```
-6. Run migrations (automatically mounted into `/docker-entrypoint-initdb.d` on fresh volume, or explicitly):
-   ```bash
-   npx tsx scripts/migrate.ts
-   ```
-7. Open `http://127.0.0.1:3000` and complete the one-time initial admin setup (locks permanently after the first user is created).
+### Option A — Instant local run (no Docker needed)
+```bash
+npm install
+npm run dev
+```
+Open `http://localhost:3000` to claim the first admin account. When `DATABASE_URL` is unset outside production, the Gateway automatically stores state durably in `.data/gateway-dev.json` (`0600`) and runs the exact same auth, 30-day verification, `403` scope enforcement, built-in passive DNS & TLS checks, read-only exposure graph, and Markdown report export.
 
-## Gateway API (Phase 2)
+### Option B — One-command self-hosted Docker Compose (PostgreSQL + strict pins)
+```bash
+./scripts/setup.sh
+```
+This script generates strong secrets in `.env`, resolves immutable `sha256` image digests for PostgreSQL and Node, runs `scripts/check-pins.ts` (startup still fails if any `PIN_REQUIRED_*` remains), builds the non-root Gateway image, starts PostgreSQL, and runs SQL migrations. Pass `--resolve-upstream` if you also want it to query `open-asm` and `user-scanner` HEAD commit SHAs from GitHub.
+
+## Gateway API
 
 | Route | Auth / Scope | Notes |
 |---|---|---|
 | `GET /healthz` | Public | Minimal `{ "status": "ok" }` |
-| `GET /auth/status` | Public | Reports whether initial admin setup is still open |
+| `GET /auth/status` | Public | Reports `needsInitialSetup` and active `storageMode` (`postgres` or `local-dev`) |
 | `POST /auth/setup` | Public (one-time) | Creates first admin account; returns `409` once locked |
 | `POST /auth/login` | Public | Rate-limited; issues CSPRNG bearer token (SHA-256 hash stored) |
 | `POST /auth/logout` | Bearer | Revokes session hash |
@@ -71,13 +67,14 @@ Deploy `open-asm` on a **dedicated VM with no other workloads or secrets**, and 
 | `GET /targets` | Bearer | Owner's targets only |
 | `POST /targets` | Bearer | Validates/normalizes; starts unverified |
 | `GET /targets/:id` | Owner | Returns `403` for another user |
-| `POST /targets/:id/verify/challenge` | Owner | Issues DNS TXT token, email OTP (fails closed `503` without SMTP), or bio token (gated `501` until Phase 4) |
+| `POST /targets/:id/verify/challenge` | Owner | Issues DNS TXT token, email OTP (real SMTP via `nodemailer`; `503` if unset), or bio token (`501` until Phase 4) |
 | `POST /targets/:id/verify` | Owner | Checks proof (or issues challenge if `{ action: "challenge" }`); sets 30-day expiry |
 | `DELETE /targets/:id` | Owner | Cascades jobs, findings, and challenges; preserves audit log entry |
-| `POST /targets/:id/scans` | Owner + Verified | Returns `403` on unverified, expired, or another user's target; returns `501` once authorized until Phase 3/4 adapters are provided |
+| `POST /targets/:id/scans` | Owner + Verified | Returns `403` on unverified/expired/cross-user targets. Runs built-in passive DNS & TLS checks for verified domain discovery; vulnerability & email/username external adapters return `501` until Phase 3/4 pinned specs are provided |
 | `GET /scans/:id` | Owner | Returns `403` for another user |
-| `GET /targets/:id/findings` | Owner + Verified | Returns `403` on unverified, expired, or another user's target |
-| `GET /targets/:id/report` | Owner + Verified | JSON report now; Markdown export in Phase 6 |
+| `GET /targets/:id/findings` | Owner + Verified | Normalized findings for verified owner |
+| `GET /targets/:id/graph` | Owner + Verified | Read-only exposure graph nodes & edges derived from findings |
+| `GET /targets/:id/report` | Owner + Verified | Ranked JSON report with fix steps (`?format=markdown` downloads Markdown) |
 | `GET /audit-log` | Bearer | Own events (`admin` sees all) |
 
 ## Verification & Testing Status
