@@ -1,229 +1,342 @@
-export type UserRole = 'owner' | 'admin';
-export type TargetType = 'domain' | 'email' | 'username';
+import type { ScanInputType } from './shared/detect';
 
-export interface PublicUser {
-  id: string;
-  email: string;
-  role: UserRole;
-  createdAt: string;
+export interface ScanSummary {
+  totalCount: number;
+  newCount: number;
+  persistedCount: number;
+  resolvedCount: number;
 }
 
-export interface TargetView {
+export interface ScanRecord {
   id: string;
-  ownerId: string;
-  type: TargetType;
-  value: string;
-  platform: string | null;
-  verification: {
-    isVerified: boolean;
-    isExpired: boolean;
-    status: 'unverified' | 'verified' | 'expired';
-    verifiedAt: string | null;
-    expiresAt: string | null;
-  };
-  createdAt: string;
+  inputValue: string;
+  inputType: ScanInputType;
+  mode: 'passive' | 'ai';
+  status: 'running' | 'completed' | 'failed';
+  summary: ScanSummary | null;
+  error: string | null;
+  startedAt: string;
+  finishedAt: string | null;
 }
 
-export interface ChallengeResponse {
-  challengeId: string;
-  method: 'dns_txt' | 'email_otp' | 'profile_bio';
-  recordName: string | null;
-  token?: string;
-  instructions: string;
-  expiresAt: string;
-  validityDaysAfterProof: number;
+export interface FindingMetadata {
+  displayName?: string | null;
+  bio?: string | null;
+  location?: string | null;
+  company?: string | null;
+  website?: string | null;
+  joinedAt?: string | null;
+  pageTitle?: string | null;
+  pageDescription?: string | null;
+  faviconUrl?: string | null;
+  stats?: Array<{ label: string; value: string | number }>;
+  links?: Array<{ label: string; url: string }>;
+  emails?: string[];
+  repos?: Array<{
+    name: string;
+    description?: string | null;
+    language?: string | null;
+    stars?: number;
+    url?: string | null;
+  }>;
 }
 
-export interface AuditEntry {
-  id: string;
-  userId: string | null;
-  action: string;
-  targetId: string | null;
-  detail: string | null;
-  at: string;
+export interface OsintInspectResult {
+  ok: boolean;
+  kind: 'github' | 'profile' | 'email' | 'domain' | 'url';
+  title: string;
+  subtitle: string | null;
+  imageUrl: string | null;
+  url: string | null;
+  summary: string;
+  details: Array<{ label: string; value: string }>;
+  stats: Array<{ label: string; value: string | number }>;
+  links: Array<{ label: string; url: string }>;
+  emails: Array<{ email: string; context?: string }>;
+  repos: Array<{
+    name: string;
+    description: string | null;
+    language: string | null;
+    stars: number;
+    url: string | null;
+  }>;
+  highlights: Array<{ label: string; items: string[] }>;
+  pivots: Array<{ label: string; value: string; type: ScanInputType }>;
+  error?: string;
 }
 
-export interface RankedFinding {
+export interface RankedScanFinding {
   id: string;
+  scanId: string;
+  inputValue: string;
+  inputType: ScanInputType;
   type: string;
   value: string;
   source: string;
   confidence: string;
   severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
-  status: string;
+  status: 'open' | 'accepted' | 'fixed' | 'unknown' | 'unconfirmed';
   platform: string | null;
-  fixStep: string;
+  url: string | null;
+  imageUrl: string | null;
+  metadata: FindingMetadata | null;
+  evidence: string | null;
+  riskNote: string | null;
+  firstSeen: string;
+  lastSeen: string;
+  updatedAt: string;
   rank: number;
+  fixStep: string;
 }
 
-export interface TargetReport {
-  target: TargetView;
+export interface ScanReport {
+  scan: ScanRecord;
   generatedAt: string;
-  format: string;
   findingsCount: number;
-  summary: {
+  counts: {
     critical: number;
     high: number;
     medium: number;
     low: number;
     info: number;
   };
-  findings: RankedFinding[];
+  findings: RankedScanFinding[];
 }
 
-export interface GraphNode {
+export interface ScanGraphNode {
   id: string;
   label: string;
   sublabel: string;
-  kind: 'target' | 'dns' | 'mail' | 'tls' | 'policy' | 'other';
+  kind: 'target' | 'dns' | 'mail' | 'tls' | 'http' | 'policy' | 'profile' | 'other';
   severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
   status: string;
   source: string;
+  url: string | null;
   x: number;
   y: number;
 }
 
-export interface GraphEdge {
+export interface ScanGraphEdge {
   id: string;
   from: string;
   to: string;
   label: string;
 }
 
-export interface ExposureGraph {
-  targetId: string;
-  nodes: GraphNode[];
-  edges: GraphEdge[];
+export interface ScanGraph {
+  scanId: string;
+  nodes: ScanGraphNode[];
+  edges: ScanGraphEdge[];
 }
 
-export class ApiError extends Error {
-  constructor(
-    public readonly status: number,
-    message: string,
-    public readonly code?: string,
-  ) {
-    super(message);
-  }
+export interface AiToolTraceEntry {
+  step: number;
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+  durationMs: number;
+  resultPreview: string;
 }
 
-async function request<T>(
-  path: string,
-  options: { method?: string; token?: string | null; body?: unknown } = {},
-): Promise<T> {
+export interface ScanAiRun {
+  scanId: string;
+  model: string;
+  baseUrl: string;
+  summary: string;
+  toolTrace: AiToolTraceEntry[];
+  steps: number;
+  createdAt: string;
+}
+
+export interface ScanPayload {
+  scan: ScanRecord;
+  report: ScanReport;
+  graph: ScanGraph;
+  ai: ScanAiRun | null;
+}
+
+export interface AiConfigView {
+  configured: boolean;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyPreview: string | null;
+  allowLocalBaseUrl: boolean;
+  updatedAt: string | null;
+  toolCount: number;
+}
+
+export interface OsintToolInfo {
+  name: string;
+  category: 'dns' | 'network' | 'identity' | 'web' | 'report';
+  description: string;
+  parameters: {
+    properties?: Record<string, { type?: string; description?: string; enum?: string[] }>;
+    required?: string[];
+  };
+}
+
+async function request<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
   const headers: Record<string, string> = {};
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-
-  let res: Response;
-  try {
-    res = await fetch(path, {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
-  } catch {
-    throw new ApiError(0, 'Gateway API is unreachable. Start the gateway server and try again.');
-  }
-
-  const contentType = res.headers.get('content-type') || '';
+  const res = await fetch(path, {
+    method: options.method ?? 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
   if (res.status === 204) {
     return undefined as T;
   }
-
+  const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
-    throw new ApiError(
-      0,
-      'Gateway API is not serving JSON at this origin. Run `npm run dev` or `docker compose up -d --build`.',
-    );
+    throw new Error('Scanner API did not return JSON. Make sure the local server is running.');
   }
-
-  const payload = (await res.json()) as Record<string, unknown>;
+  const data = (await res.json()) as Record<string, unknown>;
   if (!res.ok) {
-    throw new ApiError(
-      res.status,
-      typeof payload.error === 'string' ? payload.error : `Request failed (${res.status}).`,
-      typeof payload.code === 'string' ? payload.code : undefined,
-    );
+    throw new Error(typeof data.error === 'string' ? data.error : `Request failed (${res.status}).`);
   }
-  return payload as T;
+  return data as T;
 }
 
-export const gatewayApi = {
-  authStatus: () =>
-    request<{
-      needsInitialSetup: boolean;
-      setupTokenConfigured?: boolean;
-      storageMode?: 'postgres' | 'local-dev';
-    }>('/auth/status'),
-  setupAdmin: (email: string, password: string, setupToken: string) =>
-    request<{ token: string; expiresAt: string; user: PublicUser }>('/auth/setup', {
-      method: 'POST',
-      body: { email, password, setupToken },
-    }),
-  login: (email: string, password: string) =>
-    request<{ token: string; expiresAt: string; user: PublicUser }>('/auth/login', {
-      method: 'POST',
-      body: { email, password },
-    }),
-  logout: (token: string) => request<void>('/auth/logout', { method: 'POST', token }),
-  me: (token: string) => request<{ user: PublicUser }>('/auth/me', { token }),
-  createUser: (token: string, email: string, password: string, role: UserRole) =>
-    request<{ user: PublicUser }>('/auth/users', {
-      method: 'POST',
-      token,
-      body: { email, password, role },
-    }),
+export interface AiStreamCallbacks {
+  onStart?: (data: { scanId: string; inputType: ScanInputType; inputValue: string; model: string }) => void;
+  onStep?: (data: { step: number; maxSteps: number; phase: 'thinking' | 'tool' }) => void;
+  onToolStart?: (data: { step: number; tool: string; args: Record<string, unknown> }) => void;
+  onToolResult?: (data: { entry: AiToolTraceEntry }) => void;
+  onFinding?: (data: { finding: { type: string; value: string; severity: string; status: string } }) => void;
+}
 
-  listTargets: (token: string) => request<{ targets: TargetView[] }>('/targets', { token }),
-  createTarget: (token: string, input: { type: TargetType; value: string; platform?: string }) =>
-    request<{ target: TargetView }>('/targets', {
+export const scanApi = {
+  runScan: (input: string, type?: ScanInputType) =>
+    request<ScanPayload>('/api/scan', {
       method: 'POST',
-      token,
-      body: input,
+      body: type ? { input, type } : { input },
     }),
-  deleteTarget: (token: string, id: string) =>
-    request<void>(`/targets/${encodeURIComponent(id)}`, { method: 'DELETE', token }),
-  issueChallenge: (token: string, id: string) =>
-    request<ChallengeResponse>(`/targets/${encodeURIComponent(id)}/verify/challenge`, {
+  runAiScan: (input: string, type?: ScanInputType) =>
+    request<ScanPayload>('/api/ai/scan', {
       method: 'POST',
-      token,
+      body: type ? { input, type } : { input },
     }),
-  verifyTarget: (token: string, id: string, code?: string) =>
-    request<{ target: TargetView }>(`/targets/${encodeURIComponent(id)}/verify`, {
+  runAiScanStream: async (
+    input: string,
+    type: ScanInputType | undefined,
+    callbacks: AiStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<ScanPayload> => {
+    const res = await fetch('/api/ai/scan/stream', {
       method: 'POST',
-      token,
-      body: code ? { code } : {},
-    }),
-  startScan: (
-    token: string,
-    id: string,
-    input: { scanMode?: 'discovery' | 'vulnerability'; optInVulnerabilityScan?: boolean },
-  ) =>
-    request<{ mode?: string; findingsCount?: number; note?: string }>(
-      `/targets/${encodeURIComponent(id)}/scans`,
-      {
-        method: 'POST',
-        token,
-        body: input,
-      },
-    ),
-  getReport: (token: string, id: string) =>
-    request<TargetReport>(`/targets/${encodeURIComponent(id)}/report`, { token }),
-  getReportMarkdown: async (token: string, id: string): Promise<string> => {
-    const res = await fetch(`/targets/${encodeURIComponent(id)}/report?format=markdown`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(type ? { input, type } : { input }),
+      signal,
     });
     if (!res.ok) {
-      throw new ApiError(res.status, `Markdown export failed (${res.status}).`);
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await res.json()) as { error?: string };
+        throw new Error(data.error || `AI scan failed (${res.status}).`);
+      }
+      throw new Error(`AI scan failed (${res.status}).`);
+    }
+    if (!res.body) {
+      throw new Error('Streaming response body unavailable.');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalPayload: ScanPayload | null = null;
+    let streamError: string | null = null;
+
+    const handleChunk = (block: string) => {
+      const lines = block.split('\n');
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      if (eventName === 'start') {
+        callbacks.onStart?.(parsed as Parameters<NonNullable<AiStreamCallbacks['onStart']>>[0]);
+      } else if (eventName === 'step') {
+        callbacks.onStep?.(parsed as Parameters<NonNullable<AiStreamCallbacks['onStep']>>[0]);
+      } else if (eventName === 'tool_start') {
+        callbacks.onToolStart?.(parsed as Parameters<NonNullable<AiStreamCallbacks['onToolStart']>>[0]);
+      } else if (eventName === 'tool_result') {
+        callbacks.onToolResult?.(parsed as Parameters<NonNullable<AiStreamCallbacks['onToolResult']>>[0]);
+      } else if (eventName === 'finding') {
+        callbacks.onFinding?.(parsed as Parameters<NonNullable<AiStreamCallbacks['onFinding']>>[0]);
+      } else if (eventName === 'done') {
+        finalPayload = parsed as unknown as ScanPayload;
+      } else if (eventName === 'error') {
+        streamError = typeof parsed.error === 'string' ? parsed.error : 'AI scan failed.';
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        if (block.trim()) handleChunk(block);
+      }
+    }
+    if (buffer.trim()) {
+      handleChunk(buffer);
+    }
+    if (streamError) {
+      throw new Error(streamError);
+    }
+    if (!finalPayload) {
+      throw new Error('AI stream closed before returning results.');
+    }
+    return finalPayload;
+  },
+  listScans: (limit = 50) => request<{ scans: ScanRecord[] }>(`/api/scans?limit=${limit}`),
+  getScan: (id: string) => request<ScanPayload>(`/api/scans/${encodeURIComponent(id)}`),
+  deleteScan: (id: string) => request<void>(`/api/scans/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  triageFinding: (id: string, status: 'open' | 'accepted' | 'fixed', riskNote: string | null) =>
+    request<{ finding: RankedScanFinding }>(`/api/findings/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { status, riskNote },
+    }),
+  getMarkdownReport: async (id: string): Promise<string> => {
+    const res = await fetch(`/api/scans/${encodeURIComponent(id)}/report?format=markdown`);
+    if (!res.ok) {
+      throw new Error(`Markdown export failed (${res.status}).`);
     }
     return res.text();
   },
-  getGraph: (token: string, id: string) =>
-    request<ExposureGraph>(`/targets/${encodeURIComponent(id)}/graph`, { token }),
-  listAuditLog: (token: string, limit = 100) =>
-    request<{ entries: AuditEntry[] }>(`/audit-log?limit=${limit}`, { token }),
+  getJsonReport: async (id: string): Promise<string> => {
+    const res = await fetch(`/api/scans/${encodeURIComponent(id)}/report?format=json&download=1`);
+    if (!res.ok) {
+      throw new Error(`JSON export failed (${res.status}).`);
+    }
+    return res.text();
+  },
+  getAiConfig: () => request<AiConfigView>('/api/ai/config'),
+  saveAiConfig: (payload: { baseUrl: string; model: string; apiKey?: string; clearApiKey?: boolean }) =>
+    request<AiConfigView>('/api/ai/config', { method: 'PUT', body: payload }),
+  deleteAiConfig: () => request<AiConfigView>('/api/ai/config', { method: 'DELETE' }),
+  testAiConnection: (payload: { baseUrl: string; model: string; apiKey?: string }) =>
+    request<{ ok: boolean; models: string[]; message: string }>('/api/ai/test', {
+      method: 'POST',
+      body: payload,
+    }),
+  listAiTools: () => request<{ tools: OsintToolInfo[] }>('/api/ai/tools'),
+  inspectEntity: (payload: {
+    platform?: string | null;
+    inputType?: ScanInputType | null;
+    value?: string | null;
+    url?: string | null;
+  }) => request<OsintInspectResult>('/api/osint/inspect', { method: 'POST', body: payload }),
 };

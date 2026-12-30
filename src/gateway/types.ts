@@ -4,7 +4,7 @@ export type TargetType = 'domain' | 'email' | 'username';
 
 export type VerificationMethod = 'dns_txt' | 'email_otp' | 'profile_bio';
 
-export type ScanTool = 'open_asm' | 'user_scanner';
+export type ScanTool = 'gateway_passive' | 'open_asm' | 'user_scanner';
 
 export type ScanMode = 'discovery' | 'vulnerability' | 'identity';
 
@@ -21,6 +21,19 @@ export type FindingConfidence =
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 
 export type FindingStatus = 'open' | 'accepted' | 'fixed' | 'unknown' | 'unconfirmed';
+
+export interface ScanSummary {
+  totalCount: number;
+  newCount: number;
+  persistedCount: number;
+  resolvedCount: number;
+}
+
+export interface RateLimitResult {
+  allowed: boolean;
+  count: number;
+  resetAt: Date;
+}
 
 export interface UserRecord {
   id: string;
@@ -79,6 +92,7 @@ export interface JobRecord {
   startedAt: Date | null;
   finishedAt: Date | null;
   error: string | null;
+  summary: ScanSummary | null;
   createdAt: Date;
 }
 
@@ -94,6 +108,9 @@ export interface FindingRecord {
   severity: FindingSeverity;
   status: FindingStatus;
   platform: string | null;
+  riskNote: string | null;
+  updatedAt: Date;
+  lastJobId: string | null;
 }
 
 export interface AuditLogRecord {

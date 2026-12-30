@@ -113,7 +113,60 @@ test(
         ),
       );
 
-      // 5. Deleting target cascades while keeping audit_log entry.
+      // 5. Verify 003 migration features: rate_limits table, jobs.summary_json, finding triage.
+      const now = new Date();
+      assert.equal(
+        (await store.checkAndConsumeRateLimit('pg-test:bucket', 2, 60_000, now)).allowed,
+        true,
+      );
+      assert.equal(
+        (await store.checkAndConsumeRateLimit('pg-test:bucket', 2, 60_000, now)).allowed,
+        true,
+      );
+      assert.equal(
+        (await store.checkAndConsumeRateLimit('pg-test:bucket', 2, 60_000, now)).allowed,
+        false,
+      );
+      await store.resetRateLimit('pg-test:bucket');
+
+      const job = await store.createJob({
+        targetId: ownerTargetId,
+        tool: 'gateway_passive',
+        scanMode: 'discovery',
+        status: 'running',
+        startedAt: now,
+      });
+      const { findings, summary } = await store.upsertFindingsForScan(
+        ownerTargetId,
+        job.id,
+        [
+          {
+            type: 'http_csp_missing',
+            value: 'example.com',
+            source: 'gateway:passive_http',
+            confidence: 'verified',
+            severity: 'medium',
+            status: 'open',
+            platform: null,
+          },
+        ],
+        now,
+      );
+      assert.equal(summary.newCount, 1);
+      await store.completeJob(job.id, now, summary);
+      const jobs = await store.listJobsByTarget(ownerTargetId);
+      assert.equal(jobs[0].summary?.newCount, 1);
+
+      const triaged = await store.updateFindingTriage(
+        ownerTargetId,
+        findings[0].id,
+        { status: 'accepted', riskNote: 'PG integration triage note' },
+        now,
+      );
+      assert.equal(triaged?.status, 'accepted');
+      assert.equal(triaged?.riskNote, 'PG integration triage note');
+
+      // 6. Deleting target cascades while keeping audit_log entry.
       assert.equal((await api('DELETE', `/targets/${ownerTargetId}`, ownerToken)).status, 204);
       const auditCount = await pool.query(`SELECT COUNT(*)::int AS c FROM audit_log WHERE action = 'target.deleted'`);
       assert.ok(Number(auditCount.rows[0].c) >= 1);

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { createGatewayApp } from './app';
 import { loadGatewayConfig, scanFileForPinPlaceholders } from './config';
+import { generateOpaqueToken, hashPassword } from './crypto';
 import { createSmtpEmailSender } from './smtp';
 import { PostgresGatewayStore } from './store';
 import { defaultVerificationProviders } from './verification';
@@ -21,10 +22,15 @@ async function main(): Promise<void> {
   const config = loadGatewayConfig(process.env);
   const pool = new Pool({ connectionString: config.databaseUrl });
 
-  // Verify PostgreSQL connectivity and that Phase 2 migrations have been applied.
+  // Verify PostgreSQL connectivity and that required migrations have been applied.
   await pool.query('SELECT 1 FROM users LIMIT 1');
+  await pool.query('SELECT 1 FROM rate_limits LIMIT 1');
 
   const store = new PostgresGatewayStore(pool);
+  const singleUser = config.singleUserMode
+    ? await store.ensureLocalOwner('local@localhost', await hashPassword(generateOpaqueToken(24)))
+    : undefined;
+
   const verificationProviders = {
     ...defaultVerificationProviders,
     sendEmailOtp:
@@ -46,6 +52,8 @@ async function main(): Promise<void> {
     sessionTtlHours: config.sessionTtlHours,
     allowedOrigin: config.allowedOrigin,
     storageMode: 'postgres',
+    singleUserMode: config.singleUserMode,
+    singleUser,
     verificationProviders,
   });
 
@@ -58,8 +66,10 @@ async function main(): Promise<void> {
     });
   }
 
-  const server = app.listen(config.port, '0.0.0.0', () => {
-    console.log(`Exposure Audit Gateway listening on port ${config.port}`);
+  const server = app.listen(config.port, config.bindHost, () => {
+    console.log(
+      `Exposure Audit Gateway listening on ${config.bindHost}:${config.port}${config.singleUserMode ? ' (single-owner loopback mode)' : ''}`,
+    );
   });
 
   const shutdown = async () => {

@@ -3,7 +3,13 @@ import { generateId } from './crypto';
 import type {
   AuditLogRecord,
   FindingRecord,
+  FindingStatus,
   JobRecord,
+  JobStatus,
+  RateLimitResult,
+  ScanMode,
+  ScanSummary,
+  ScanTool,
   SessionRecord,
   TargetRecord,
   TargetType,
@@ -43,6 +49,14 @@ export interface CreateChallengeInput {
   createdAt?: Date;
 }
 
+export interface CreateJobInput {
+  targetId: string;
+  tool: ScanTool;
+  scanMode: ScanMode;
+  status: JobStatus;
+  startedAt: Date;
+}
+
 export interface CreateAuditLogInput {
   userId: string | null;
   action: string;
@@ -59,12 +73,19 @@ export interface CreateFindingInput {
   severity: FindingRecord['severity'];
   status: FindingRecord['status'];
   platform?: string | null;
+  lastJobId?: string | null;
+}
+
+export interface UpdateFindingTriageInput {
+  status: FindingStatus;
+  riskNote: string | null;
 }
 
 export interface GatewayStore {
   countUsers(): Promise<number>;
   createUser(input: CreateUserInput): Promise<UserRecord>;
   createFirstUserAsAdmin(input: Omit<CreateUserInput, 'role'>): Promise<UserRecord | null>;
+  ensureLocalOwner(email: string, passwordHash: string): Promise<UserRecord>;
   findUserByEmail(email: string): Promise<UserRecord | null>;
   findUserById(id: string): Promise<UserRecord | null>;
 
@@ -84,10 +105,36 @@ export interface GatewayStore {
   incrementChallengeAttempts(challengeId: string): Promise<number>;
   consumeChallenge(challengeId: string, consumedAt: Date): Promise<void>;
 
+  createJob(input: CreateJobInput): Promise<JobRecord>;
+  completeJob(jobId: string, finishedAt: Date, summary: ScanSummary): Promise<JobRecord | null>;
+  failJob(jobId: string, finishedAt: Date, error: string): Promise<JobRecord | null>;
   findJobById(jobId: string): Promise<JobRecord | null>;
   listJobsByTarget(targetId: string): Promise<JobRecord[]>;
+
   listFindingsByTarget(targetId: string): Promise<FindingRecord[]>;
+  findFindingById(targetId: string, findingId: string): Promise<FindingRecord | null>;
   insertFinding(input: CreateFindingInput): Promise<FindingRecord>;
+  upsertFindingsForScan(
+    targetId: string,
+    jobId: string,
+    candidates: Array<Omit<CreateFindingInput, 'targetId' | 'lastJobId'>>,
+    now: Date,
+    coveredSources?: string[],
+  ): Promise<{ findings: FindingRecord[]; summary: ScanSummary }>;
+  updateFindingTriage(
+    targetId: string,
+    findingId: string,
+    input: UpdateFindingTriageInput,
+    now: Date,
+  ): Promise<FindingRecord | null>;
+
+  checkAndConsumeRateLimit(
+    key: string,
+    maxAttempts: number,
+    windowMs: number,
+    now: Date,
+  ): Promise<RateLimitResult>;
+  resetRateLimit(key: string): Promise<void>;
 
   appendAuditLog(input: CreateAuditLogInput): Promise<AuditLogRecord>;
   listAuditLogs(options: { userId?: string; limit?: number }): Promise<AuditLogRecord[]>;
@@ -104,17 +151,6 @@ function mapUser(row: Record<string, unknown>): UserRecord {
     email: String(row.email),
     passwordHash: String(row.password_hash),
     role: String(row.role) as UserRole,
-    createdAt: toDate(row.created_at as Date | string)!,
-  };
-}
-
-function mapSession(row: Record<string, unknown>): SessionRecord {
-  return {
-    id: String(row.id),
-    userId: String(row.user_id),
-    tokenHash: String(row.token_hash),
-    expiresAt: toDate(row.expires_at as Date | string)!,
-    revokedAt: toDate(row.revoked_at as Date | string | null),
     createdAt: toDate(row.created_at as Date | string)!,
   };
 }
@@ -148,6 +184,7 @@ function mapChallenge(row: Record<string, unknown>): VerificationChallengeRecord
 }
 
 function mapJob(row: Record<string, unknown>): JobRecord {
+  const rawSummary = row.summary_json as ScanSummary | null | undefined;
   return {
     id: String(row.id),
     targetId: String(row.target_id),
@@ -157,11 +194,13 @@ function mapJob(row: Record<string, unknown>): JobRecord {
     startedAt: toDate(row.started_at as Date | string | null),
     finishedAt: toDate(row.finished_at as Date | string | null),
     error: row.error === null || row.error === undefined ? null : String(row.error),
+    summary: rawSummary ?? null,
     createdAt: toDate(row.created_at as Date | string)!,
   };
 }
 
 function mapFinding(row: Record<string, unknown>): FindingRecord {
+  const lastSeen = toDate(row.last_seen as Date | string)!;
   return {
     id: String(row.id),
     targetId: String(row.target_id),
@@ -169,11 +208,14 @@ function mapFinding(row: Record<string, unknown>): FindingRecord {
     value: String(row.value),
     source: String(row.source),
     firstSeen: toDate(row.first_seen as Date | string)!,
-    lastSeen: toDate(row.last_seen as Date | string)!,
+    lastSeen,
     confidence: String(row.confidence) as FindingRecord['confidence'],
     severity: String(row.severity) as FindingRecord['severity'],
     status: String(row.status) as FindingRecord['status'],
     platform: row.platform === null || row.platform === undefined ? null : String(row.platform),
+    riskNote: row.risk_note === null || row.risk_note === undefined ? null : String(row.risk_note),
+    updatedAt: toDate(row.updated_at as Date | string | null) ?? lastSeen,
+    lastJobId: row.last_job_id === null || row.last_job_id === undefined ? null : String(row.last_job_id),
   };
 }
 
@@ -186,6 +228,10 @@ function mapAudit(row: Record<string, unknown>): AuditLogRecord {
     detail: row.detail === null || row.detail === undefined ? null : String(row.detail),
     at: toDate(row.at as Date | string)!,
   };
+}
+
+function findingKey(type: string, value: string): string {
+  return `${type.toLowerCase()}::${value}`;
 }
 
 export class PostgresGatewayStore implements GatewayStore {
@@ -211,7 +257,6 @@ export class PostgresGatewayStore implements GatewayStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      // Advisory lock guarantees atomic first-run admin bootstrap.
       await client.query('SELECT pg_advisory_xact_lock(724091523)');
       const countRes = await client.query('SELECT COUNT(*)::int AS count FROM users');
       if (Number(countRes.rows[0]?.count ?? 0) > 0) {
@@ -233,6 +278,20 @@ export class PostgresGatewayStore implements GatewayStore {
     } finally {
       client.release();
     }
+  }
+
+  async ensureLocalOwner(email: string, passwordHash: string): Promise<UserRecord> {
+    const existing = await this.findUserByEmail(email);
+    if (existing) return existing;
+    const id = generateId();
+    const res = await this.pool.query(
+      `INSERT INTO users (id, email, password_hash, role)
+       VALUES ($1, $2, $3, 'owner')
+       ON CONFLICT (lower(email)) DO UPDATE SET email = EXCLUDED.email
+       RETURNING id, email, password_hash, role, created_at`,
+      [id, email.toLowerCase(), passwordHash],
+    );
+    return mapUser(res.rows[0]);
   }
 
   async findUserByEmail(email: string): Promise<UserRecord | null> {
@@ -261,7 +320,15 @@ export class PostgresGatewayStore implements GatewayStore {
        RETURNING id, user_id, token_hash, expires_at, revoked_at, created_at`,
       [id, input.userId, input.tokenHash, input.expiresAt],
     );
-    return mapSession(res.rows[0]);
+    const row = res.rows[0];
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      tokenHash: String(row.token_hash),
+      expiresAt: toDate(row.expires_at as Date | string)!,
+      revokedAt: toDate(row.revoked_at as Date | string | null),
+      createdAt: toDate(row.created_at as Date | string)!,
+    };
   }
 
   async findActiveSessionByTokenHash(
@@ -429,9 +496,42 @@ export class PostgresGatewayStore implements GatewayStore {
     );
   }
 
+  async createJob(input: CreateJobInput): Promise<JobRecord> {
+    const id = generateId();
+    const res = await this.pool.query(
+      `INSERT INTO jobs (id, target_id, tool, scan_mode, status, started_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, target_id, tool, scan_mode, status, started_at, finished_at, error, summary_json, created_at`,
+      [id, input.targetId, input.tool, input.scanMode, input.status, input.startedAt],
+    );
+    return mapJob(res.rows[0]);
+  }
+
+  async completeJob(jobId: string, finishedAt: Date, summary: ScanSummary): Promise<JobRecord | null> {
+    const res = await this.pool.query(
+      `UPDATE jobs
+       SET status = 'completed', finished_at = $2, summary_json = $3::jsonb
+       WHERE id = $1
+       RETURNING id, target_id, tool, scan_mode, status, started_at, finished_at, error, summary_json, created_at`,
+      [jobId, finishedAt, JSON.stringify(summary)],
+    );
+    return res.rows[0] ? mapJob(res.rows[0]) : null;
+  }
+
+  async failJob(jobId: string, finishedAt: Date, error: string): Promise<JobRecord | null> {
+    const res = await this.pool.query(
+      `UPDATE jobs
+       SET status = 'failed', finished_at = $2, error = $3
+       WHERE id = $1
+       RETURNING id, target_id, tool, scan_mode, status, started_at, finished_at, error, summary_json, created_at`,
+      [jobId, finishedAt, error],
+    );
+    return res.rows[0] ? mapJob(res.rows[0]) : null;
+  }
+
   async findJobById(jobId: string): Promise<JobRecord | null> {
     const res = await this.pool.query(
-      `SELECT id, target_id, tool, scan_mode, status, started_at, finished_at, error, created_at
+      `SELECT id, target_id, tool, scan_mode, status, started_at, finished_at, error, summary_json, created_at
        FROM jobs WHERE id = $1`,
       [jobId],
     );
@@ -440,7 +540,7 @@ export class PostgresGatewayStore implements GatewayStore {
 
   async listJobsByTarget(targetId: string): Promise<JobRecord[]> {
     const res = await this.pool.query(
-      `SELECT id, target_id, tool, scan_mode, status, started_at, finished_at, error, created_at
+      `SELECT id, target_id, tool, scan_mode, status, started_at, finished_at, error, summary_json, created_at
        FROM jobs WHERE target_id = $1 ORDER BY created_at DESC`,
       [targetId],
     );
@@ -449,20 +549,29 @@ export class PostgresGatewayStore implements GatewayStore {
 
   async listFindingsByTarget(targetId: string): Promise<FindingRecord[]> {
     const res = await this.pool.query(
-      `SELECT id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform
+      `SELECT id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, risk_note, updated_at, last_job_id
        FROM findings WHERE target_id = $1 ORDER BY last_seen DESC`,
       [targetId],
     );
     return res.rows.map(mapFinding);
   }
 
+  async findFindingById(targetId: string, findingId: string): Promise<FindingRecord | null> {
+    const res = await this.pool.query(
+      `SELECT id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, risk_note, updated_at, last_job_id
+       FROM findings WHERE target_id = $1 AND id = $2`,
+      [targetId, findingId],
+    );
+    return res.rows[0] ? mapFinding(res.rows[0]) : null;
+  }
+
   async insertFinding(input: CreateFindingInput): Promise<FindingRecord> {
     assertFindingAllowed(input.type);
     const id = generateId();
     const res = await this.pool.query(
-      `INSERT INTO findings (id, target_id, type, value, source, confidence, severity, status, platform)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       RETURNING id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform`,
+      `INSERT INTO findings (id, target_id, type, value, source, confidence, severity, status, platform, last_job_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, risk_note, updated_at, last_job_id`,
       [
         id,
         input.targetId,
@@ -473,9 +582,157 @@ export class PostgresGatewayStore implements GatewayStore {
         input.severity,
         input.status,
         input.platform ?? null,
+        input.lastJobId ?? null,
       ],
     );
     return mapFinding(res.rows[0]);
+  }
+
+  async upsertFindingsForScan(
+    targetId: string,
+    jobId: string,
+    candidates: Array<Omit<CreateFindingInput, 'targetId' | 'lastJobId'>>,
+    now: Date,
+    coveredSources?: string[],
+  ): Promise<{ findings: FindingRecord[]; summary: ScanSummary }> {
+    const existing = await this.listFindingsByTarget(targetId);
+    const byKey = new Map<string, FindingRecord>();
+    for (const f of existing) {
+      byKey.set(findingKey(f.type, f.value), f);
+    }
+
+    const seenKeys = new Set<string>();
+    const touchedSources = new Set<string>(coveredSources ?? []);
+    let newCount = 0;
+    let persistedCount = 0;
+    let resolvedCount = 0;
+    const output: FindingRecord[] = [];
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      for (const candidate of candidates) {
+        assertFindingAllowed(candidate.type);
+        const key = findingKey(candidate.type, candidate.value);
+        seenKeys.add(key);
+        touchedSources.add(candidate.source);
+        const prev = byKey.get(key);
+
+        if (prev) {
+          persistedCount += 1;
+          // Preserve manual 'accepted' triage status across rescans.
+          const nextStatus = prev.status === 'accepted' ? 'accepted' : candidate.status;
+          const res = await client.query(
+            `UPDATE findings
+             SET last_seen = $2, confidence = $3, severity = $4, status = $5, last_job_id = $6, updated_at = $2
+             WHERE id = $1
+             RETURNING id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, risk_note, updated_at, last_job_id`,
+            [prev.id, now, candidate.confidence, candidate.severity, nextStatus, jobId],
+          );
+          output.push(mapFinding(res.rows[0]));
+        } else {
+          newCount += 1;
+          const id = generateId();
+          const res = await client.query(
+            `INSERT INTO findings (id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, last_job_id, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10, $11, $6)
+             RETURNING id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, risk_note, updated_at, last_job_id`,
+            [
+              id,
+              targetId,
+              candidate.type,
+              candidate.value,
+              candidate.source,
+              now,
+              candidate.confidence,
+              candidate.severity,
+              candidate.status,
+              candidate.platform ?? null,
+              jobId,
+            ],
+          );
+          output.push(mapFinding(res.rows[0]));
+        }
+      }
+
+      // Mark previously open findings from the same source that disappeared as fixed.
+      for (const prev of existing) {
+        if (
+          touchedSources.has(prev.source) &&
+          !seenKeys.has(findingKey(prev.type, prev.value)) &&
+          prev.status === 'open'
+        ) {
+          resolvedCount += 1;
+          await client.query(
+            `UPDATE findings SET status = 'fixed', updated_at = $2, last_job_id = $3 WHERE id = $1`,
+            [prev.id, now, jobId],
+          );
+        }
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    return {
+      findings: output,
+      summary: {
+        totalCount: candidates.length,
+        newCount,
+        persistedCount,
+        resolvedCount,
+      },
+    };
+  }
+
+  async updateFindingTriage(
+    targetId: string,
+    findingId: string,
+    input: UpdateFindingTriageInput,
+    now: Date,
+  ): Promise<FindingRecord | null> {
+    const res = await this.pool.query(
+      `UPDATE findings
+       SET status = $3, risk_note = $4, updated_at = $5
+       WHERE target_id = $1 AND id = $2
+       RETURNING id, target_id, type, value, source, first_seen, last_seen, confidence, severity, status, platform, risk_note, updated_at, last_job_id`,
+      [targetId, findingId, input.status, input.riskNote, now],
+    );
+    return res.rows[0] ? mapFinding(res.rows[0]) : null;
+  }
+
+  async checkAndConsumeRateLimit(
+    key: string,
+    maxAttempts: number,
+    windowMs: number,
+    now: Date,
+  ): Promise<RateLimitResult> {
+    const resetAt = new Date(now.getTime() + windowMs);
+    const res = await this.pool.query(
+      `INSERT INTO rate_limits (bucket_key, count, reset_at)
+       VALUES ($1, 1, $2)
+       ON CONFLICT (bucket_key) DO UPDATE SET
+         count = CASE WHEN rate_limits.reset_at <= $3 THEN 1 ELSE rate_limits.count + 1 END,
+         reset_at = CASE WHEN rate_limits.reset_at <= $3 THEN $2 ELSE rate_limits.reset_at END
+       RETURNING count, reset_at`,
+      [key, resetAt, now],
+    );
+    const count = Number(res.rows[0].count);
+    const bucketResetAt = toDate(res.rows[0].reset_at as Date | string)!;
+    return {
+      allowed: count <= maxAttempts,
+      count,
+      resetAt: bucketResetAt,
+    };
+  }
+
+  async resetRateLimit(key: string): Promise<void> {
+    await this.pool.query('DELETE FROM rate_limits WHERE bucket_key = $1', [key]);
   }
 
   async appendAuditLog(input: CreateAuditLogInput): Promise<AuditLogRecord> {
@@ -519,6 +776,7 @@ export class MemoryGatewayStore implements GatewayStore {
   public readonly challenges = new Map<string, VerificationChallengeRecord>();
   public readonly jobs = new Map<string, JobRecord>();
   public readonly findings = new Map<string, FindingRecord>();
+  public readonly rateLimits = new Map<string, { count: number; resetAt: Date }>();
   public readonly auditLog: AuditLogRecord[] = [];
 
   async countUsers(): Promise<number> {
@@ -546,10 +804,14 @@ export class MemoryGatewayStore implements GatewayStore {
   }
 
   async createFirstUserAsAdmin(input: Omit<CreateUserInput, 'role'>): Promise<UserRecord | null> {
-    if (this.users.size > 0) {
-      return null;
-    }
+    if (this.users.size > 0) return null;
     return this.createUser({ ...input, role: 'admin' });
+  }
+
+  async ensureLocalOwner(email: string, passwordHash: string): Promise<UserRecord> {
+    const existing = await this.findUserByEmail(email);
+    if (existing) return existing;
+    return this.createUser({ email, passwordHash, role: 'owner' });
   }
 
   async findUserByEmail(email: string): Promise<UserRecord | null> {
@@ -700,9 +962,42 @@ export class MemoryGatewayStore implements GatewayStore {
 
   async consumeChallenge(challengeId: string, consumedAt: Date): Promise<void> {
     const challenge = this.challenges.get(challengeId);
-    if (challenge) {
-      challenge.consumedAt = consumedAt;
-    }
+    if (challenge) challenge.consumedAt = consumedAt;
+  }
+
+  async createJob(input: CreateJobInput): Promise<JobRecord> {
+    const record: JobRecord = {
+      id: generateId(),
+      targetId: input.targetId,
+      tool: input.tool,
+      scanMode: input.scanMode,
+      status: input.status,
+      startedAt: input.startedAt,
+      finishedAt: null,
+      error: null,
+      summary: null,
+      createdAt: input.startedAt,
+    };
+    this.jobs.set(record.id, record);
+    return record;
+  }
+
+  async completeJob(jobId: string, finishedAt: Date, summary: ScanSummary): Promise<JobRecord | null> {
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    job.status = 'completed';
+    job.finishedAt = finishedAt;
+    job.summary = summary;
+    return job;
+  }
+
+  async failJob(jobId: string, finishedAt: Date, error: string): Promise<JobRecord | null> {
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    job.status = 'failed';
+    job.finishedAt = finishedAt;
+    job.error = error;
+    return job;
   }
 
   async findJobById(jobId: string): Promise<JobRecord | null> {
@@ -721,6 +1016,12 @@ export class MemoryGatewayStore implements GatewayStore {
       .sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime());
   }
 
+  async findFindingById(targetId: string, findingId: string): Promise<FindingRecord | null> {
+    const finding = this.findings.get(findingId);
+    if (!finding || finding.targetId !== targetId) return null;
+    return finding;
+  }
+
   async insertFinding(input: CreateFindingInput): Promise<FindingRecord> {
     assertFindingAllowed(input.type);
     const now = new Date();
@@ -736,9 +1037,133 @@ export class MemoryGatewayStore implements GatewayStore {
       severity: input.severity,
       status: input.status,
       platform: input.platform ?? null,
+      riskNote: null,
+      updatedAt: now,
+      lastJobId: input.lastJobId ?? null,
     };
     this.findings.set(record.id, record);
     return record;
+  }
+
+  async upsertFindingsForScan(
+    targetId: string,
+    jobId: string,
+    candidates: Array<Omit<CreateFindingInput, 'targetId' | 'lastJobId'>>,
+    now: Date,
+    coveredSources?: string[],
+  ): Promise<{ findings: FindingRecord[]; summary: ScanSummary }> {
+    const existing = await this.listFindingsByTarget(targetId);
+    const byKey = new Map<string, FindingRecord>();
+    for (const f of existing) {
+      byKey.set(findingKey(f.type, f.value), f);
+    }
+
+    const seenKeys = new Set<string>();
+    const touchedSources = new Set<string>(coveredSources ?? []);
+    let newCount = 0;
+    let persistedCount = 0;
+    let resolvedCount = 0;
+    const output: FindingRecord[] = [];
+
+    for (const candidate of candidates) {
+      assertFindingAllowed(candidate.type);
+      const key = findingKey(candidate.type, candidate.value);
+      seenKeys.add(key);
+      touchedSources.add(candidate.source);
+      const prev = byKey.get(key);
+
+      if (prev) {
+        persistedCount += 1;
+        prev.lastSeen = now;
+        prev.updatedAt = now;
+        prev.confidence = candidate.confidence;
+        prev.severity = candidate.severity;
+        prev.status = prev.status === 'accepted' ? 'accepted' : candidate.status;
+        prev.lastJobId = jobId;
+        output.push(prev);
+      } else {
+        newCount += 1;
+        const record: FindingRecord = {
+          id: generateId(),
+          targetId,
+          type: candidate.type,
+          value: candidate.value,
+          source: candidate.source,
+          firstSeen: now,
+          lastSeen: now,
+          confidence: candidate.confidence,
+          severity: candidate.severity,
+          status: candidate.status,
+          platform: candidate.platform ?? null,
+          riskNote: null,
+          updatedAt: now,
+          lastJobId: jobId,
+        };
+        this.findings.set(record.id, record);
+        output.push(record);
+      }
+    }
+
+    for (const prev of existing) {
+      if (
+        touchedSources.has(prev.source) &&
+        !seenKeys.has(findingKey(prev.type, prev.value)) &&
+        prev.status === 'open'
+      ) {
+        resolvedCount += 1;
+        prev.status = 'fixed';
+        prev.updatedAt = now;
+        prev.lastJobId = jobId;
+      }
+    }
+
+    return {
+      findings: output,
+      summary: {
+        totalCount: candidates.length,
+        newCount,
+        persistedCount,
+        resolvedCount,
+      },
+    };
+  }
+
+  async updateFindingTriage(
+    targetId: string,
+    findingId: string,
+    input: UpdateFindingTriageInput,
+    now: Date,
+  ): Promise<FindingRecord | null> {
+    const finding = this.findings.get(findingId);
+    if (!finding || finding.targetId !== targetId) return null;
+    finding.status = input.status;
+    finding.riskNote = input.riskNote;
+    finding.updatedAt = now;
+    return finding;
+  }
+
+  async checkAndConsumeRateLimit(
+    key: string,
+    maxAttempts: number,
+    windowMs: number,
+    now: Date,
+  ): Promise<RateLimitResult> {
+    const existing = this.rateLimits.get(key);
+    if (!existing || existing.resetAt.getTime() <= now.getTime()) {
+      const entry = { count: 1, resetAt: new Date(now.getTime() + windowMs) };
+      this.rateLimits.set(key, entry);
+      return { allowed: true, count: 1, resetAt: entry.resetAt };
+    }
+    existing.count += 1;
+    return {
+      allowed: existing.count <= maxAttempts,
+      count: existing.count,
+      resetAt: existing.resetAt,
+    };
+  }
+
+  async resetRateLimit(key: string): Promise<void> {
+    this.rateLimits.delete(key);
   }
 
   async appendAuditLog(input: CreateAuditLogInput): Promise<AuditLogRecord> {

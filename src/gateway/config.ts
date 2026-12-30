@@ -75,9 +75,16 @@ export function scanFileForPinPlaceholders(filePath: string): string[] {
   return hits;
 }
 
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
+}
+
 export interface GatewayConfig {
   nodeEnv: string;
   port: number;
+  bindHost: string;
+  singleUserMode: boolean;
   databaseUrl: string;
   allowedOrigin: string | null;
   initialSetupToken: string | null;
@@ -131,9 +138,19 @@ export function loadGatewayConfig(env: Record<string, string | undefined>): Gate
   const smtpFrom = env.SMTP_FROM?.trim() || null;
   const smtpPort = Number.parseInt(env.SMTP_PORT || '587', 10);
 
+  const singleUserMode = env.SINGLE_USER_MODE?.trim().toLowerCase() === 'true';
+  const bindHost = env.BIND_HOST?.trim() || (singleUserMode ? '127.0.0.1' : '0.0.0.0');
+  if (singleUserMode && !isLoopbackHost(bindHost)) {
+    throw new Error(
+      `Startup aborted: SINGLE_USER_MODE=true is only allowed when BIND_HOST is loopback (127.0.0.1 or ::1), got "${bindHost}".`,
+    );
+  }
+
   return {
     nodeEnv: env.NODE_ENV?.trim() || 'production',
     port,
+    bindHost,
+    singleUserMode,
     databaseUrl,
     allowedOrigin: allowedOriginRaw || null,
     initialSetupToken,

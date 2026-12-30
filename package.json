@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "tsx src/gateway/server.ts",
+    "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
@@ -13,6 +13,7 @@
     "check-pins": "tsx scripts/check-pins.ts",
     "migrate": "tsx scripts/migrate.ts",
     "setup": "bash scripts/setup.sh",
+    "test:scanner": "tsx --test src/scanner/scanner.test.ts",
     "test:gateway": "tsx --test src/gateway/gateway.test.ts",
     "test:pg": "tsx --test src/gateway/postgres.integration.test.ts"
   },

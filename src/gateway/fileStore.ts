@@ -5,19 +5,29 @@ import {
   type CreateAuditLogInput,
   type CreateChallengeInput,
   type CreateFindingInput,
+  type CreateJobInput,
   type CreateSessionInput,
   type CreateTargetInput,
   type CreateUserInput,
+  type UpdateFindingTriageInput,
 } from './store';
 import type {
   AuditLogRecord,
   FindingRecord,
   JobRecord,
+  RateLimitResult,
+  ScanSummary,
   SessionRecord,
   TargetRecord,
   UserRecord,
   VerificationChallengeRecord,
 } from './types';
+
+interface SerializedRateLimit {
+  key: string;
+  count: number;
+  resetAt: string;
+}
 
 interface SerializedState {
   users: UserRecord[];
@@ -26,6 +36,7 @@ interface SerializedState {
   challenges: VerificationChallengeRecord[];
   jobs: JobRecord[];
   findings: FindingRecord[];
+  rateLimits: SerializedRateLimit[];
   auditLog: AuditLogRecord[];
 }
 
@@ -53,9 +64,7 @@ export class LocalFileGatewayStore extends MemoryGatewayStore {
   }
 
   private loadFromDisk(): void {
-    if (!fs.existsSync(this.filePath)) {
-      return;
-    }
+    if (!fs.existsSync(this.filePath)) return;
     try {
       const raw = fs.readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<SerializedState>;
@@ -91,15 +100,23 @@ export class LocalFileGatewayStore extends MemoryGatewayStore {
           ...j,
           startedAt: reviveOptionalDate(j.startedAt),
           finishedAt: reviveOptionalDate(j.finishedAt),
+          summary: j.summary ?? null,
           createdAt: reviveDate(j.createdAt),
         });
       }
       for (const f of parsed.findings ?? []) {
+        const lastSeen = reviveDate(f.lastSeen);
         this.findings.set(f.id, {
           ...f,
           firstSeen: reviveDate(f.firstSeen),
-          lastSeen: reviveDate(f.lastSeen),
+          lastSeen,
+          riskNote: f.riskNote ?? null,
+          updatedAt: reviveOptionalDate(f.updatedAt) ?? lastSeen,
+          lastJobId: f.lastJobId ?? null,
         });
+      }
+      for (const rl of parsed.rateLimits ?? []) {
+        this.rateLimits.set(rl.key, { count: rl.count, resetAt: reviveDate(rl.resetAt) });
       }
       for (const e of parsed.auditLog ?? []) {
         this.auditLog.push({ ...e, at: reviveDate(e.at) });
@@ -119,6 +136,11 @@ export class LocalFileGatewayStore extends MemoryGatewayStore {
       challenges: Array.from(this.challenges.values()),
       jobs: Array.from(this.jobs.values()),
       findings: Array.from(this.findings.values()),
+      rateLimits: Array.from(this.rateLimits.entries()).map(([key, v]) => ({
+        key,
+        count: v.count,
+        resetAt: v.resetAt.toISOString(),
+      })),
       auditLog: this.auditLog,
     };
     const tmpPath = `${this.filePath}.${process.pid}.tmp`;
@@ -127,72 +149,116 @@ export class LocalFileGatewayStore extends MemoryGatewayStore {
   }
 
   override async createUser(input: CreateUserInput): Promise<UserRecord> {
-    const record = await super.createUser(input);
+    const r = await super.createUser(input);
     this.persist();
-    return record;
+    return r;
   }
-
   override async createFirstUserAsAdmin(input: Omit<CreateUserInput, 'role'>): Promise<UserRecord | null> {
-    const record = await super.createFirstUserAsAdmin(input);
-    if (record) this.persist();
-    return record;
+    const r = await super.createFirstUserAsAdmin(input);
+    if (r) this.persist();
+    return r;
   }
-
-  override async createSession(input: CreateSessionInput): Promise<SessionRecord> {
-    const record = await super.createSession(input);
+  override async ensureLocalOwner(email: string, passwordHash: string): Promise<UserRecord> {
+    const r = await super.ensureLocalOwner(email, passwordHash);
     this.persist();
-    return record;
+    return r;
   }
-
+  override async createSession(input: CreateSessionInput): Promise<SessionRecord> {
+    const r = await super.createSession(input);
+    this.persist();
+    return r;
+  }
   override async revokeSessionByTokenHash(tokenHash: string, now: Date): Promise<void> {
     await super.revokeSessionByTokenHash(tokenHash, now);
     this.persist();
   }
-
   override async createTarget(input: CreateTargetInput): Promise<TargetRecord> {
-    const record = await super.createTarget(input);
+    const r = await super.createTarget(input);
     this.persist();
-    return record;
+    return r;
   }
-
   override async markTargetVerified(targetId: string, verifiedAt: Date, expiresAt: Date): Promise<TargetRecord | null> {
-    const record = await super.markTargetVerified(targetId, verifiedAt, expiresAt);
-    if (record) this.persist();
-    return record;
+    const r = await super.markTargetVerified(targetId, verifiedAt, expiresAt);
+    if (r) this.persist();
+    return r;
   }
-
   override async deleteTarget(targetId: string): Promise<boolean> {
-    const deleted = await super.deleteTarget(targetId);
-    if (deleted) this.persist();
-    return deleted;
+    const d = await super.deleteTarget(targetId);
+    if (d) this.persist();
+    return d;
   }
-
   override async createChallenge(input: CreateChallengeInput): Promise<VerificationChallengeRecord> {
-    const record = await super.createChallenge(input);
+    const r = await super.createChallenge(input);
     this.persist();
-    return record;
+    return r;
   }
-
   override async incrementChallengeAttempts(challengeId: string): Promise<number> {
-    const attempts = await super.incrementChallengeAttempts(challengeId);
+    const a = await super.incrementChallengeAttempts(challengeId);
     this.persist();
-    return attempts;
+    return a;
   }
-
   override async consumeChallenge(challengeId: string, consumedAt: Date): Promise<void> {
     await super.consumeChallenge(challengeId, consumedAt);
     this.persist();
   }
-
-  override async insertFinding(input: CreateFindingInput): Promise<FindingRecord> {
-    const record = await super.insertFinding(input);
+  override async createJob(input: CreateJobInput): Promise<JobRecord> {
+    const r = await super.createJob(input);
     this.persist();
-    return record;
+    return r;
   }
-
-  override async appendAuditLog(input: CreateAuditLogInput): Promise<AuditLogRecord> {
-    const record = await super.appendAuditLog(input);
+  override async completeJob(jobId: string, finishedAt: Date, summary: ScanSummary): Promise<JobRecord | null> {
+    const r = await super.completeJob(jobId, finishedAt, summary);
+    if (r) this.persist();
+    return r;
+  }
+  override async failJob(jobId: string, finishedAt: Date, error: string): Promise<JobRecord | null> {
+    const r = await super.failJob(jobId, finishedAt, error);
+    if (r) this.persist();
+    return r;
+  }
+  override async insertFinding(input: CreateFindingInput): Promise<FindingRecord> {
+    const r = await super.insertFinding(input);
     this.persist();
-    return record;
+    return r;
+  }
+  override async upsertFindingsForScan(
+    targetId: string,
+    jobId: string,
+    candidates: Array<Omit<CreateFindingInput, 'targetId' | 'lastJobId'>>,
+    now: Date,
+    coveredSources?: string[],
+  ): Promise<{ findings: FindingRecord[]; summary: ScanSummary }> {
+    const r = await super.upsertFindingsForScan(targetId, jobId, candidates, now, coveredSources);
+    this.persist();
+    return r;
+  }
+  override async updateFindingTriage(
+    targetId: string,
+    findingId: string,
+    input: UpdateFindingTriageInput,
+    now: Date,
+  ): Promise<FindingRecord | null> {
+    const r = await super.updateFindingTriage(targetId, findingId, input, now);
+    if (r) this.persist();
+    return r;
+  }
+  override async checkAndConsumeRateLimit(
+    key: string,
+    maxAttempts: number,
+    windowMs: number,
+    now: Date,
+  ): Promise<RateLimitResult> {
+    const r = await super.checkAndConsumeRateLimit(key, maxAttempts, windowMs, now);
+    this.persist();
+    return r;
+  }
+  override async resetRateLimit(key: string): Promise<void> {
+    await super.resetRateLimit(key);
+    this.persist();
+  }
+  override async appendAuditLog(input: CreateAuditLogInput): Promise<AuditLogRecord> {
+    const r = await super.appendAuditLog(input);
+    this.persist();
+    return r;
   }
 }

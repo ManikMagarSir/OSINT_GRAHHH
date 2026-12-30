@@ -1,6 +1,6 @@
 import type { FindingRecord, FindingSeverity, TargetView } from './types';
 
-export type GraphNodeKind = 'target' | 'dns' | 'mail' | 'tls' | 'policy' | 'other';
+export type GraphNodeKind = 'target' | 'dns' | 'mail' | 'tls' | 'http' | 'policy' | 'other';
 
 export interface GraphNode {
   id: string;
@@ -30,10 +30,19 @@ export interface ExposureGraph {
 function classifyFinding(type: string): GraphNodeKind {
   const lower = type.toLowerCase();
   if (lower.startsWith('tls_')) return 'tls';
-  if (lower.startsWith('dns_mx') || lower.startsWith('spf_') || lower.startsWith('dmarc_')) {
+  if (lower.startsWith('http_')) return 'http';
+  if (
+    lower.startsWith('dns_mx') ||
+    lower.startsWith('spf_') ||
+    lower.startsWith('dmarc_') ||
+    lower.startsWith('dkim_') ||
+    lower.startsWith('bimi_')
+  ) {
     return 'mail';
   }
-  if (lower.startsWith('caa_')) return 'policy';
+  if (lower.startsWith('caa_') || lower.startsWith('dnssec_') || lower.startsWith('security_txt_')) {
+    return 'policy';
+  }
   if (lower.startsWith('dns_')) return 'dns';
   return 'other';
 }

@@ -4,7 +4,15 @@ import { buildExposureGraph } from './graph';
 import { runPassiveDomainAudit, type PassiveFindingCandidate } from './passiveDomainAudit';
 import { buildRankedReport, renderReportMarkdown } from './report';
 import type { GatewayStore } from './store';
-import type { PublicUser, TargetRecord, TargetView, UserRecord } from './types';
+import type {
+  FindingRecord,
+  FindingStatus,
+  JobRecord,
+  PublicUser,
+  TargetRecord,
+  TargetView,
+  UserRecord,
+} from './types';
 import { normalizeEmail, validateAndNormalizeTarget } from './validation';
 import {
   buildChallenge,
@@ -32,9 +40,48 @@ export interface GatewayAppOptions {
   sessionTtlHours?: number;
   allowedOrigin?: string | null;
   storageMode?: 'postgres' | 'local-dev';
+  singleUserMode?: boolean;
+  singleUser?: UserRecord;
   verificationProviders?: VerificationProviders;
   passiveDomainAuditor?: (domain: string) => Promise<PassiveFindingCandidate[]>;
   now?: () => Date;
+}
+
+const TRIAGE_STATUSES = new Set<FindingStatus>(['open', 'accepted', 'fixed']);
+const MAX_RISK_NOTE_LENGTH = 1000;
+
+function serializeFinding(f: FindingRecord) {
+  return {
+    id: f.id,
+    targetId: f.targetId,
+    type: f.type,
+    value: f.value,
+    source: f.source,
+    firstSeen: f.firstSeen.toISOString(),
+    lastSeen: f.lastSeen.toISOString(),
+    updatedAt: f.updatedAt.toISOString(),
+    lastJobId: f.lastJobId,
+    confidence: f.confidence,
+    severity: f.severity,
+    status: f.status,
+    platform: f.platform,
+    riskNote: f.riskNote,
+  };
+}
+
+function serializeJob(job: JobRecord) {
+  return {
+    id: job.id,
+    targetId: job.targetId,
+    tool: job.tool,
+    scanMode: job.scanMode,
+    status: job.status,
+    startedAt: job.startedAt?.toISOString() ?? null,
+    finishedAt: job.finishedAt?.toISOString() ?? null,
+    error: job.error,
+    summary: job.summary,
+    createdAt: job.createdAt.toISOString(),
+  };
 }
 
 interface AuthenticatedRequest extends Request {
@@ -84,10 +131,15 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
     sessionTtlHours = 12,
     allowedOrigin = null,
     storageMode = 'postgres',
+    singleUserMode = false,
+    singleUser,
     verificationProviders = defaultVerificationProviders,
     passiveDomainAuditor = runPassiveDomainAudit,
     now = () => new Date(),
   } = options;
+  if (singleUserMode && !singleUser) {
+    throw new Error('Gateway misconfiguration: singleUser must be provided when singleUserMode is enabled.');
+  }
   const initialSetupTokenHash = initialSetupToken ? hashToken(initialSetupToken, hmacSecret) : null;
 
   const app = express();
@@ -105,7 +157,7 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -114,30 +166,30 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
     next();
   });
 
-  // In-memory login attempt rate limiter (per IP+email AND global per email).
-  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-  function checkRateLimit(key: string, maxAttempts: number): boolean {
-    const currentMs = now().getTime();
-    const entry = loginAttempts.get(key);
-    if (!entry || entry.resetAt <= currentMs) {
-      loginAttempts.set(key, { count: 1, resetAt: currentMs + LOGIN_WINDOW_MS });
-      return true;
-    }
-    if (entry.count >= maxAttempts) {
-      return false;
-    }
-    entry.count += 1;
-    return true;
-  }
-
-  function checkLoginRateLimit(ip: string, email: string): boolean {
-    const ipEmailOk = checkRateLimit(`ip_email:${ip}:${email}`, MAX_LOGIN_ATTEMPTS_PER_WINDOW);
-    const emailOk = checkRateLimit(`email:${email}`, MAX_LOGIN_ATTEMPTS_PER_EMAIL);
-    return ipEmailOk && emailOk;
+  // DB-backed login rate limiter (per IP+email AND global per email).
+  async function checkLoginRateLimit(ip: string, email: string): Promise<boolean> {
+    const ts = now();
+    const ipEmailRes = await store.checkAndConsumeRateLimit(
+      `login:ip_email:${ip}:${email}`,
+      MAX_LOGIN_ATTEMPTS_PER_WINDOW,
+      LOGIN_WINDOW_MS,
+      ts,
+    );
+    const emailRes = await store.checkAndConsumeRateLimit(
+      `login:email:${email}`,
+      MAX_LOGIN_ATTEMPTS_PER_EMAIL,
+      LOGIN_WINDOW_MS,
+      ts,
+    );
+    return ipEmailRes.allowed && emailRes.allowed;
   }
 
   async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    if (singleUserMode && singleUser) {
+      req.user = singleUser;
+      next();
+      return;
+    }
     const token = extractBearerToken(req);
     if (!token) {
       res.status(401).json({ error: 'Authentication required.' });
@@ -208,10 +260,21 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
 
   app.get('/auth/status', async (_req: Request, res: Response, next: NextFunction) => {
     try {
+      if (singleUserMode && singleUser) {
+        res.status(200).json({
+          needsInitialSetup: false,
+          setupTokenConfigured: false,
+          singleUserMode: true,
+          user: toPublicUser(singleUser),
+          storageMode,
+        });
+        return;
+      }
       const count = await store.countUsers();
       res.status(200).json({
         needsInitialSetup: count === 0,
         setupTokenConfigured: Boolean(initialSetupTokenHash),
+        singleUserMode: false,
         storageMode,
       });
     } catch (err) {
@@ -221,6 +284,10 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
 
   app.post('/auth/setup', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      if (singleUserMode) {
+        res.status(409).json({ error: 'Initial setup is disabled in local single-owner mode.' });
+        return;
+      }
       const emailRaw = req.body?.email;
       const passwordRaw = req.body?.password;
       const setupTokenRaw = req.body?.setupToken;
@@ -288,6 +355,10 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
 
   app.post('/auth/login', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      if (singleUserMode) {
+        res.status(409).json({ error: 'Login is disabled in local single-owner mode.' });
+        return;
+      }
       const emailRaw = req.body?.email;
       const passwordRaw = req.body?.password;
       if (typeof emailRaw !== 'string' || typeof passwordRaw !== 'string') {
@@ -296,7 +367,7 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       }
       const email = emailRaw.trim().toLowerCase();
       const ip = req.ip || 'unknown';
-      if (!checkLoginRateLimit(ip, email)) {
+      if (!(await checkLoginRateLimit(ip, email))) {
         res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
         return;
       }
@@ -322,8 +393,8 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
-      loginAttempts.delete(`ip_email:${ip}:${email}`);
-      loginAttempts.delete(`email:${email}`);
+      await store.resetRateLimit(`login:ip_email:${ip}:${email}`);
+      await store.resetRateLimit(`login:email:${email}`);
       const token = generateOpaqueToken(32);
       const expiresAt = new Date(now().getTime() + sessionTtlHours * 60 * 60 * 1000);
       await store.createSession({
@@ -345,6 +416,10 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
 
   app.post('/auth/logout', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
+      if (singleUserMode) {
+        res.status(204).end();
+        return;
+      }
       await store.revokeSessionByTokenHash(req.sessionTokenHash!, now());
       await store.appendAuditLog({
         userId: req.user!.id,
@@ -359,12 +434,16 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
   });
 
   app.get('/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    res.status(200).json({ user: toPublicUser(req.user!) });
+    res.status(200).json({ user: toPublicUser(req.user!), singleUserMode });
   });
 
   // Admin-only user creation (keeps self-hosted instance closed to public signup).
   app.post('/auth/users', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
+      if (singleUserMode) {
+        res.status(409).json({ error: 'Multi-user management is disabled in local single-owner mode.' });
+        return;
+      }
       if (req.user!.role !== 'admin') {
         res.status(403).json({ error: 'Forbidden: admin role required.' });
         return;
@@ -688,12 +767,21 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
           return;
         }
         if (mode === 'discovery') {
-          const candidates = await passiveDomainAuditor(target.value);
-          const inserted = [];
-          for (const candidate of candidates) {
-            inserted.push(
-              await store.insertFinding({
-                targetId: target.id,
+          const ts = now();
+          const job = await store.createJob({
+            targetId: target.id,
+            tool: 'gateway_passive',
+            scanMode: 'discovery',
+            status: 'running',
+            startedAt: ts,
+          });
+          try {
+            const candidates = await passiveDomainAuditor(target.value);
+            const finishedAt = now();
+            const { findings, summary } = await store.upsertFindingsForScan(
+              target.id,
+              job.id,
+              candidates.map((candidate) => ({
                 type: candidate.type,
                 value: candidate.value,
                 source: candidate.source,
@@ -701,31 +789,37 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
                 severity: candidate.severity,
                 status: candidate.status,
                 platform: candidate.platform,
-              }),
+              })),
+              finishedAt,
+              ['gateway:passive_dns', 'gateway:passive_tls', 'gateway:passive_http'],
             );
+            await store.completeJob(job.id, finishedAt, summary);
+            await store.appendAuditLog({
+              userId: req.user!.id,
+              action: 'scan.passive_domain_completed',
+              targetId: target.id,
+              detail: `total:${summary.totalCount}:new:${summary.newCount}:persisted:${summary.persistedCount}:resolved:${summary.resolvedCount}`,
+            });
+            res.status(200).json({
+              jobId: job.id,
+              mode: 'passive_dns_tls_http',
+              summary,
+              findingsCount: findings.length,
+              findings: findings.map(serializeFinding),
+              note: 'Ran built-in passive DNS, DKIM/BIMI, DNSSEC, wildcard, TLS, HTTP headers/CSP, cookie-flag, and security.txt checks. Deep subdomain/vuln scanning awaits pinned open-asm spec (Phase 3).',
+            });
+            return;
+          } catch (scanErr) {
+            const errMsg = scanErr instanceof Error ? scanErr.message.slice(0, 400) : 'Passive scan failed.';
+            await store.failJob(job.id, now(), errMsg);
+            await store.appendAuditLog({
+              userId: req.user!.id,
+              action: 'scan.passive_domain_failed',
+              targetId: target.id,
+              detail: 'passive_audit_error',
+            });
+            throw scanErr;
           }
-          await store.appendAuditLog({
-            userId: req.user!.id,
-            action: 'scan.passive_domain_completed',
-            targetId: target.id,
-            detail: `findings:${inserted.length}`,
-          });
-          res.status(200).json({
-            mode: 'passive_dns_tls',
-            findingsCount: inserted.length,
-            findings: inserted.map((f) => ({
-              id: f.id,
-              targetId: f.targetId,
-              type: f.type,
-              value: f.value,
-              source: f.source,
-              confidence: f.confidence,
-              severity: f.severity,
-              status: f.status,
-            })),
-            note: 'Ran built-in passive DNS & TLS checks. Deep subdomain/vuln scanning awaits pinned open-asm spec (Phase 3).',
-          });
-          return;
         }
       }
 
@@ -742,6 +836,24 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       res.status(501).json({
         error: `Target is authorized and verified, but the ${phaseLabel} scan adapter is not enabled yet. Provide pinned source and API spec to proceed.`,
         code: 'ADAPTER_NOT_CONFIGURED',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/targets/:id/scans', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const target = await loadOwnedTarget(req, res, {
+        requireVerified: false,
+        actionOnDenied: 'scans.read_denied',
+      });
+      if (!target) return;
+
+      const jobs = await store.listJobsByTarget(target.id);
+      res.status(200).json({
+        targetId: target.id,
+        scans: jobs.map(serializeJob),
       });
     } catch (err) {
       next(err);
@@ -772,17 +884,7 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
         return;
       }
       res.status(200).json({
-        scan: {
-          id: job.id,
-          targetId: job.targetId,
-          tool: job.tool,
-          scanMode: job.scanMode,
-          status: job.status,
-          startedAt: job.startedAt?.toISOString() ?? null,
-          finishedAt: job.finishedAt?.toISOString() ?? null,
-          error: job.error,
-          createdAt: job.createdAt.toISOString(),
-        },
+        scan: serializeJob(job),
       });
     } catch (err) {
       next(err);
@@ -800,24 +902,89 @@ export function createGatewayApp(options: GatewayAppOptions): express.Express {
       const findings = await store.listFindingsByTarget(target.id);
       res.status(200).json({
         targetId: target.id,
-        findings: findings.map((f) => ({
-          id: f.id,
-          targetId: f.targetId,
-          type: f.type,
-          value: f.value,
-          source: f.source,
-          firstSeen: f.firstSeen.toISOString(),
-          lastSeen: f.lastSeen.toISOString(),
-          confidence: f.confidence,
-          severity: f.severity,
-          status: f.status,
-          platform: f.platform,
-        })),
+        findings: findings.map(serializeFinding),
       });
     } catch (err) {
       next(err);
     }
   });
+
+  app.patch(
+    '/targets/:id/findings/:findingId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const target = await loadOwnedTarget(req, res, {
+          requireVerified: true,
+          actionOnDenied: 'finding.triage_denied',
+        });
+        if (!target) return;
+
+        const findingId = String(req.params.findingId ?? '');
+        if (!UUID_REGEX.test(findingId)) {
+          res.status(400).json({ error: 'Invalid finding identifier.' });
+          return;
+        }
+
+        const existing = await store.findFindingById(target.id, findingId);
+        if (!existing) {
+          res.status(404).json({ error: 'Finding not found for this target.' });
+          return;
+        }
+
+        const statusRaw = req.body?.status;
+        const status: FindingStatus =
+          statusRaw === undefined ? existing.status : (String(statusRaw) as FindingStatus);
+        if (!TRIAGE_STATUSES.has(status)) {
+          res.status(400).json({
+            error: 'Status must be one of "open", "accepted", or "fixed".',
+          });
+          return;
+        }
+
+        let riskNote: string | null = existing.riskNote;
+        if (req.body?.riskNote !== undefined) {
+          if (req.body.riskNote === null) {
+            riskNote = null;
+          } else if (typeof req.body.riskNote === 'string') {
+            const trimmed = req.body.riskNote.trim();
+            if (trimmed.length > MAX_RISK_NOTE_LENGTH) {
+              res.status(400).json({
+                error: `Risk note must be ${MAX_RISK_NOTE_LENGTH} characters or fewer.`,
+              });
+              return;
+            }
+            riskNote = trimmed.length > 0 ? trimmed : null;
+          } else {
+            res.status(400).json({ error: 'Risk note must be a string or null.' });
+            return;
+          }
+        }
+
+        const updated = await store.updateFindingTriage(
+          target.id,
+          findingId,
+          { status, riskNote },
+          now(),
+        );
+        if (!updated) {
+          res.status(404).json({ error: 'Finding not found for this target.' });
+          return;
+        }
+
+        await store.appendAuditLog({
+          userId: req.user!.id,
+          action: 'finding.triaged',
+          targetId: target.id,
+          detail: `status:${updated.status}:note:${updated.riskNote ? 'present' : 'empty'}`,
+        });
+
+        res.status(200).json({ finding: serializeFinding(updated) });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   app.get('/targets/:id/graph', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {

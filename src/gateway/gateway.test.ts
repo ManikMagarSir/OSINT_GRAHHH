@@ -9,7 +9,14 @@ import { assertPinsResolved, loadGatewayConfig, validatePins } from './config';
 import { generateId, hashPassword, verifyPassword } from './crypto';
 import { LocalFileGatewayStore } from './fileStore';
 import { buildExposureGraph } from './graph';
-import { analyzeDnsSnapshot, analyzeTlsSnapshot } from './passiveDomainAudit';
+import {
+  analyzeDkimAndBimi,
+  analyzeDnsSnapshot,
+  analyzeDnssecAndWildcard,
+  analyzeHttpSecurity,
+  analyzeTlsSnapshot,
+  type PassiveFindingCandidate,
+} from './passiveDomainAudit';
 import { buildRankedReport, renderReportMarkdown } from './report';
 import { MemoryGatewayStore } from './store';
 import {
@@ -49,12 +56,17 @@ async function startTestGateway(options?: {
   enableEmail?: boolean;
   enableBio?: boolean;
   setupToken?: string | null;
+  singleUserMode?: boolean;
+  passiveDomainAuditor?: (domain: string) => Promise<PassiveFindingCandidate[]>;
 }): Promise<TestHarness> {
   const store = new MemoryGatewayStore();
   let currentNow = new Date('2026-12-30T10:00:00.000Z');
   const dnsRecords = new Map<string, string[][]>();
   const sentOtps: Array<{ to: string; code: string }> = [];
   const bioMap = new Map<string, string>();
+  const singleUser = options?.singleUserMode
+    ? await store.ensureLocalOwner('local@localhost', await hashPassword('LocalOnlyPlaceholder123!'))
+    : undefined;
 
   const providers: VerificationProviders = {
     resolveTxt: async (hostname) => dnsRecords.get(hostname) ?? [],
@@ -72,27 +84,31 @@ async function startTestGateway(options?: {
     store,
     hmacSecret: 'test-hmac-secret-do-not-use-in-prod',
     initialSetupToken: options?.setupToken === undefined ? TEST_SETUP_TOKEN : options.setupToken,
+    singleUserMode: options?.singleUserMode ?? false,
+    singleUser,
     verificationProviders: providers,
-    passiveDomainAuditor: async (domain) => [
-      {
-        type: 'dmarc_missing',
-        value: `_dmarc.${domain}`,
-        source: 'gateway:passive_dns',
-        confidence: 'verified',
-        severity: 'high',
-        status: 'open',
-        platform: null,
-      },
-      {
-        type: 'caa_missing',
-        value: domain,
-        source: 'gateway:passive_dns',
-        confidence: 'verified',
-        severity: 'low',
-        status: 'open',
-        platform: null,
-      },
-    ],
+    passiveDomainAuditor:
+      options?.passiveDomainAuditor ??
+      (async (domain) => [
+        {
+          type: 'dmarc_missing',
+          value: `_dmarc.${domain}`,
+          source: 'gateway:passive_dns',
+          confidence: 'verified',
+          severity: 'high',
+          status: 'open',
+          platform: null,
+        },
+        {
+          type: 'caa_missing',
+          value: domain,
+          source: 'gateway:passive_dns',
+          confidence: 'verified',
+          severity: 'low',
+          status: 'open',
+          platform: null,
+        },
+      ]),
     now: () => currentNow,
   });
 
@@ -148,6 +164,16 @@ test('pin checker fails when any PIN_REQUIRED placeholder remains', () => {
 
   const loaded = loadGatewayConfig(validPinEnv());
   assert.equal(loaded.port, 3000);
+  assert.equal(loaded.singleUserMode, false);
+  assert.equal(loaded.bindHost, '0.0.0.0');
+
+  // SINGLE_USER_MODE must fail closed on non-loopback BIND_HOST.
+  assert.throws(() =>
+    loadGatewayConfig(validPinEnv({ SINGLE_USER_MODE: 'true', BIND_HOST: '0.0.0.0' })),
+  );
+  const single = loadGatewayConfig(validPinEnv({ SINGLE_USER_MODE: 'true' }));
+  assert.equal(single.singleUserMode, true);
+  assert.equal(single.bindHost, '127.0.0.1');
 });
 
 test('scrypt password hashing verifies matching password and rejects wrong password', async () => {
@@ -327,6 +353,7 @@ test('acceptance test: scan on unverified, expired, or another user target retur
       startedAt: new Date(),
       finishedAt: new Date(),
       error: null,
+      summary: null,
       createdAt: new Date(),
     });
     assert.equal((await apiJson(gw.baseUrl, 'GET', `/scans/${jobId}`, { token: bobToken })).status, 403);
@@ -346,8 +373,9 @@ test('acceptance test: scan on unverified, expired, or another user target retur
       body: { scanMode: 'discovery' },
     });
     assert.equal(verifiedScan.status, 200);
-    assert.equal(verifiedScan.data.mode, 'passive_dns_tls');
+    assert.equal(verifiedScan.data.mode, 'passive_dns_tls_http');
     assert.equal(verifiedScan.data.findingsCount, 2);
+    assert.ok(typeof verifiedScan.data.jobId === 'string');
 
     // Graph and Markdown report enforce ownership/verification and return real data.
     assert.equal(
@@ -564,6 +592,9 @@ test('passive DNS/TLS analyzer, ranked report, graph builder, and durable dev st
     targetId: targetView.id,
     firstSeen: new Date(),
     lastSeen: new Date(),
+    updatedAt: new Date(),
+    lastJobId: null,
+    riskNote: null,
   }));
 
   const report = buildRankedReport(targetView, storedFindings);
@@ -723,6 +754,7 @@ test('login rate limit, email OTP resend cooldown/hourly cap/expiry, and admin i
       startedAt: new Date(),
       finishedAt: new Date(),
       error: null,
+      summary: null,
       createdAt: new Date(),
     });
 
@@ -736,5 +768,329 @@ test('login rate limit, email OTP resend cooldown/hourly cap/expiry, and admin i
     assert.equal((await apiJson(gw.baseUrl, 'GET', `/scans/${bobJobId}`, { token: adminToken })).status, 403);
   } finally {
     await gw.close();
+  }
+});
+
+test('expanded passive analyzers: DKIM/BIMI, DNSSEC/wildcard, HTTP headers/CSP, cookie flags w/o values, security.txt', () => {
+  const dkimFindings = analyzeDkimAndBimi({
+    domain: 'example.com',
+    hasMx: true,
+    foundSelectors: [
+      { selector: 'google', record: 'v=DKIM1; k=rsa; p=MIIBIjANBgkqhki' },
+      { selector: 'old', record: 'v=DKIM1; p=' },
+    ],
+    bimiRecord: null,
+  });
+  assert.ok(dkimFindings.some((f) => f.type === 'dkim_selector' && f.value.includes('google._domainkey.')));
+  assert.ok(dkimFindings.some((f) => f.type === 'dkim_revoked' && f.value.includes('old._domainkey.')));
+  assert.ok(dkimFindings.some((f) => f.type === 'bimi_missing'));
+
+  const dkimMissing = analyzeDkimAndBimi({
+    domain: 'example.com',
+    hasMx: true,
+    foundSelectors: [],
+    bimiRecord: 'v=BIMI1; l=https://example.com/logo.svg;',
+  });
+  assert.ok(dkimMissing.some((f) => f.type === 'dkim_not_found' && f.severity === 'medium'));
+  assert.ok(dkimMissing.some((f) => f.type === 'bimi_record'));
+
+  const dnssecUnknown = analyzeDnssecAndWildcard({
+    domain: 'example.com',
+    dnssecStatus: 'unknown',
+    dnssecDetail: 'DNSSEC query timed out',
+    wildcardDetected: true,
+    wildcardIps: ['203.0.113.9'],
+  });
+  assert.ok(dnssecUnknown.some((f) => f.type === 'dnssec_unknown' && f.status === 'unknown'));
+  assert.ok(dnssecUnknown.some((f) => f.type === 'dns_wildcard_detected'));
+
+  const dnssecEnabled = analyzeDnssecAndWildcard({
+    domain: 'example.com',
+    dnssecStatus: 'enabled',
+    dnssecDetail: 'DS record present',
+    wildcardDetected: false,
+    wildcardIps: [],
+  });
+  assert.ok(dnssecEnabled.some((f) => f.type === 'dnssec_enabled' && f.status === 'fixed'));
+  assert.ok(dnssecEnabled.some((f) => f.type === 'dns_no_wildcard' && f.status === 'fixed'));
+
+  const httpFindings = analyzeHttpSecurity(
+    {
+      domain: 'example.com',
+      reachable: true,
+      finalUrl: 'https://example.com/',
+      statusCode: 200,
+      headers: {
+        'strict-transport-security': 'max-age=300',
+        'content-security-policy': "default-src 'self' 'unsafe-inline'",
+        'referrer-policy': 'unsafe-url',
+      },
+      setCookies: ['sessionid=SUPER_SECRET_VALUE_XYZ; Path=/'],
+      securityTxt: {
+        found: true,
+        statusCode: 200,
+        body: 'Contact: mailto:security@example.com\nExpires: 2025-01-01T00:00:00Z\n',
+      },
+      error: null,
+    },
+    new Date('2026-12-30T10:00:00.000Z'),
+  );
+
+  assert.ok(httpFindings.some((f) => f.type === 'http_hsts_short'));
+  assert.ok(httpFindings.some((f) => f.type === 'http_csp_weak'));
+  assert.ok(httpFindings.some((f) => f.type === 'http_xcto_missing'));
+  assert.ok(httpFindings.some((f) => f.type === 'http_frame_protection_missing'));
+  assert.ok(httpFindings.some((f) => f.type === 'http_referrer_policy_weak'));
+  assert.ok(httpFindings.some((f) => f.type === 'http_permissions_policy_missing'));
+  assert.ok(httpFindings.some((f) => f.type === 'security_txt_expired'));
+
+  const cookieFinding = httpFindings.find((f) => f.type === 'http_cookie_insecure');
+  assert.ok(cookieFinding);
+  assert.ok(cookieFinding.value.includes('sessionid'));
+  assert.ok(cookieFinding.value.includes('Secure'));
+  assert.ok(!cookieFinding.value.includes('SUPER_SECRET_VALUE_XYZ'), 'Cookie value must never be stored');
+
+  // Graph classifies HTTP findings as 'http' and security.txt as 'policy'.
+  const targetView = {
+    id: generateId(),
+    ownerId: generateId(),
+    type: 'domain' as const,
+    value: 'example.com',
+    platform: null,
+    verification: {
+      isVerified: true,
+      isExpired: false,
+      status: 'verified' as const,
+      verifiedAt: '2026-12-30T10:00:00.000Z',
+      expiresAt: '2027-01-29T10:00:00.000Z',
+    },
+    createdAt: '2026-12-30T10:00:00.000Z',
+  };
+  const graph = buildExposureGraph(
+    targetView,
+    httpFindings.map((f) => ({
+      ...f,
+      id: generateId(),
+      targetId: targetView.id,
+      firstSeen: new Date(),
+      lastSeen: new Date(),
+      updatedAt: new Date(),
+      lastJobId: null,
+      riskNote: null,
+    })),
+  );
+  assert.ok(graph.nodes.some((n) => n.kind === 'http'));
+  assert.ok(graph.nodes.some((n) => n.kind === 'policy'));
+});
+
+test('triage lifecycle, scan diff history, and accepted status preservation across rescans', async () => {
+  let scanRun = 0;
+  const gw = await startTestGateway({
+    passiveDomainAuditor: async (domain) => {
+      scanRun += 1;
+      if (scanRun === 1) {
+        return [
+          {
+            type: 'dmarc_missing',
+            value: `_dmarc.${domain}`,
+            source: 'gateway:passive_dns',
+            confidence: 'verified',
+            severity: 'high',
+            status: 'open',
+            platform: null,
+          },
+          {
+            type: 'http_csp_missing',
+            value: domain,
+            source: 'gateway:passive_http',
+            confidence: 'verified',
+            severity: 'medium',
+            status: 'open',
+            platform: null,
+          },
+        ];
+      }
+      // Run 2: dmarc_missing resolved, http_csp_missing persisted (accepted), http_hsts_missing new!
+      return [
+        {
+          type: 'http_csp_missing',
+          value: domain,
+          source: 'gateway:passive_http',
+          confidence: 'verified',
+          severity: 'medium',
+          status: 'open',
+          platform: null,
+        },
+        {
+          type: 'http_hsts_missing',
+          value: domain,
+          source: 'gateway:passive_http',
+          confidence: 'verified',
+          severity: 'medium',
+          status: 'open',
+          platform: null,
+        },
+      ];
+    },
+  });
+
+  try {
+    const setup = await apiJson(gw.baseUrl, 'POST', '/auth/setup', {
+      body: {
+        email: 'owner@example.com',
+        password: 'OwnerStrongPassword1!',
+        setupToken: TEST_SETUP_TOKEN,
+      },
+    });
+    const token = String(setup.data.token);
+
+    const targetRes = await apiJson(gw.baseUrl, 'POST', '/targets', {
+      token,
+      body: { type: 'domain', value: 'triage.example.com' },
+    });
+    const targetId = (targetRes.data.target as { id: string }).id;
+
+    // Verify target via DNS TXT.
+    const challenge = await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/verify/challenge`, { token });
+    gw.dnsRecords.set(String(challenge.data.recordName), [[String(challenge.data.token)]]);
+    assert.equal((await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/verify`, { token })).status, 200);
+
+    // Run 1: 2 new findings.
+    const scan1 = await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/scans`, {
+      token,
+      body: { scanMode: 'discovery' },
+    });
+    assert.equal(scan1.status, 200);
+    assert.deepEqual(scan1.data.summary, {
+      totalCount: 2,
+      newCount: 2,
+      persistedCount: 0,
+      resolvedCount: 0,
+    });
+
+    const findings1 = scan1.data.findings as Array<{ id: string; type: string; status: string }>;
+    const cspFinding = findings1.find((f) => f.type === 'http_csp_missing')!;
+
+    // Invalid triage status -> 400.
+    assert.equal(
+      (
+        await apiJson(gw.baseUrl, 'PATCH', `/targets/${targetId}/findings/${cspFinding.id}`, {
+          token,
+          body: { status: 'ignored' },
+        })
+      ).status,
+      400,
+    );
+
+    // Mark CSP finding as accepted with risk note.
+    const triageRes = await apiJson(gw.baseUrl, 'PATCH', `/targets/${targetId}/findings/${cspFinding.id}`, {
+      token,
+      body: { status: 'accepted', riskNote: 'Legacy marketing embed; tracked in ticket SEC-42' },
+    });
+    assert.equal(triageRes.status, 200);
+    const triaged = triageRes.data.finding as { status: string; riskNote: string };
+    assert.equal(triaged.status, 'accepted');
+    assert.equal(triaged.riskNote, 'Legacy marketing embed; tracked in ticket SEC-42');
+
+    // Run 2: dmarc_missing auto-resolved to fixed, http_csp_missing stays accepted, http_hsts_missing is new.
+    const scan2 = await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/scans`, {
+      token,
+      body: { scanMode: 'discovery' },
+    });
+    assert.equal(scan2.status, 200);
+    assert.deepEqual(scan2.data.summary, {
+      totalCount: 2,
+      newCount: 1,
+      persistedCount: 1,
+      resolvedCount: 1,
+    });
+
+    const findings2 = (await apiJson(gw.baseUrl, 'GET', `/targets/${targetId}/findings`, { token })).data
+      .findings as Array<{ type: string; status: string; riskNote: string | null }>;
+    assert.equal(findings2.find((f) => f.type === 'http_csp_missing')?.status, 'accepted');
+    assert.equal(
+      findings2.find((f) => f.type === 'http_csp_missing')?.riskNote,
+      'Legacy marketing embed; tracked in ticket SEC-42',
+    );
+    assert.equal(findings2.find((f) => f.type === 'dmarc_missing')?.status, 'fixed');
+    assert.equal(findings2.find((f) => f.type === 'http_hsts_missing')?.status, 'open');
+
+    // Markdown export includes the Risk Note column and note text.
+    const mdRes = await fetch(`${gw.baseUrl}/targets/${targetId}/report?format=markdown`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const mdText = await mdRes.text();
+    assert.ok(mdText.includes('Risk Note'));
+    assert.ok(mdText.includes('Legacy marketing embed; tracked in ticket SEC-42'));
+
+    // Scan history lists both runs.
+    const history = await apiJson(gw.baseUrl, 'GET', `/targets/${targetId}/scans`, { token });
+    assert.equal(history.status, 200);
+    assert.equal((history.data.scans as unknown[]).length, 2);
+  } finally {
+    await gw.close();
+  }
+});
+
+test('single-owner loopback mode skips login but still enforces verification (403)', async () => {
+  const gw = await startTestGateway({ singleUserMode: true });
+  try {
+    const status = await apiJson(gw.baseUrl, 'GET', '/auth/status');
+    assert.equal(status.status, 200);
+    assert.equal(status.data.singleUserMode, true);
+    assert.equal(status.data.needsInitialSetup, false);
+    assert.ok(status.data.user);
+
+    // Auth mutation routes are disabled in single-owner mode.
+    assert.equal((await apiJson(gw.baseUrl, 'POST', '/auth/setup', { body: {} })).status, 409);
+    assert.equal((await apiJson(gw.baseUrl, 'POST', '/auth/login', { body: {} })).status, 409);
+
+    // Targets work with zero Bearer token.
+    const createRes = await apiJson(gw.baseUrl, 'POST', '/targets', {
+      body: { type: 'domain', value: 'solo.example.com' },
+    });
+    assert.equal(createRes.status, 201);
+    const targetId = (createRes.data.target as { id: string }).id;
+
+    // Scanning an unverified target STILL returns 403!
+    const blockedScan = await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/scans`, {
+      body: { scanMode: 'discovery' },
+    });
+    assert.equal(blockedScan.status, 403);
+    assert.equal(blockedScan.data.verificationStatus, 'unverified');
+
+    // Verify target and run passive scan without any login token.
+    const challenge = await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/verify/challenge`);
+    assert.equal(challenge.status, 201);
+    gw.dnsRecords.set(String(challenge.data.recordName), [[String(challenge.data.token)]]);
+    assert.equal((await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/verify`)).status, 200);
+    assert.equal(
+      (await apiJson(gw.baseUrl, 'POST', `/targets/${targetId}/scans`, { body: { scanMode: 'discovery' } }))
+        .status,
+      200,
+    );
+  } finally {
+    await gw.close();
+  }
+});
+
+test('LocalFileGatewayStore persists DB-backed rate limits across reload', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-rl-'));
+  const tmpFile = path.join(tmpDir, 'gateway.json');
+  const t0 = new Date('2026-12-30T10:00:00.000Z');
+  try {
+    const storeA = new LocalFileGatewayStore(tmpFile);
+    assert.equal((await storeA.checkAndConsumeRateLimit('login:email:a@b.com', 2, 60_000, t0)).allowed, true);
+    assert.equal((await storeA.checkAndConsumeRateLimit('login:email:a@b.com', 2, 60_000, t0)).allowed, true);
+
+    // Reload store from disk and confirm the 3rd attempt in the same window is blocked!
+    const storeB = new LocalFileGatewayStore(tmpFile);
+    assert.equal((await storeB.checkAndConsumeRateLimit('login:email:a@b.com', 2, 60_000, t0)).allowed, false);
+
+    // After window expires, counter resets cleanly.
+    const tLater = new Date(t0.getTime() + 61_000);
+    assert.equal((await storeB.checkAndConsumeRateLimit('login:email:a@b.com', 2, 60_000, tLater)).allowed, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

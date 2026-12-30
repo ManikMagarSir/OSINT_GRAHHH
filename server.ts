@@ -1,85 +1,47 @@
 import 'dotenv/config';
-import crypto from 'node:crypto';
-import { createServer as createViteServer } from 'vite';
-import { createGatewayApp } from './src/gateway/app';
-import { LocalFileGatewayStore } from './src/gateway/fileStore';
-import { createSmtpEmailSender } from './src/gateway/smtp';
-import { defaultVerificationProviders } from './src/gateway/verification';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createInstantScanApp } from './src/scanner/app';
+import { SqliteScanStore } from './src/scanner/sqliteStore';
 
-/**
- * Unified dev/preview entrypoint for local execution on port 3000.
- *
- * - Production (`NODE_ENV=production`) or any deployment with `DATABASE_URL`
- *   delegates strictly to `src/gateway/server.ts` (enforces resolved
- *   PIN_REQUIRED checks and PostgreSQL).
- * - Local non-production dev without `DATABASE_URL` binds strictly to
- *   `127.0.0.1` so other hosts on the network cannot reach the admin setup
- *   screen, and stores state in `.data/gateway-dev.json` (mode 0600).
- */
 async function start(): Promise<void> {
-  if (process.env.NODE_ENV === 'production' || Boolean(process.env.DATABASE_URL?.trim())) {
-    await import('./src/gateway/server');
-    return;
-  }
-
   const port = Number.parseInt(process.env.PORT || '3000', 10);
-  const hmacSecret =
-    process.env.SESSION_HMAC_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+  const isProd = process.env.NODE_ENV === 'production';
+  const host = process.env.BIND_HOST?.trim() || (isProd ? '0.0.0.0' : '127.0.0.1');
+  const dbPath = process.env.SQLITE_PATH?.trim() || path.resolve('.data/exposure-audit.sqlite');
 
-  const store = new LocalFileGatewayStore();
-  let initialSetupToken = process.env.INITIAL_SETUP_TOKEN?.trim() || null;
-  const userCount = await store.countUsers();
+  const store = new SqliteScanStore(dbPath);
+  const app = createInstantScanApp({ store });
 
-  if (!initialSetupToken && userCount === 0) {
-    initialSetupToken = crypto.randomBytes(24).toString('hex');
-    console.log('');
-    console.log('=== Exposure Audit Gateway: One-Time Initial Setup Token ===');
-    console.log(`INITIAL_SETUP_TOKEN=${initialSetupToken}`);
-    console.log('Use this token once to create the first admin account.');
-    console.log('============================================================');
-    console.log('');
+  if (isProd) {
+    const distDir = path.resolve('dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get(/^(?!\/(api|healthz)(\/|$)).*/, (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
   }
 
-  const smtpHost = process.env.SMTP_HOST?.trim() || null;
-  const smtpFrom = process.env.SMTP_FROM?.trim() || null;
-  const smtpPort = Number.parseInt(process.env.SMTP_PORT || '587', 10);
+  const server = app.listen(port, host, () => {
+    console.log(`Exposure Audit running at http://${host}:${port} (SQLite: ${dbPath})`);
+  });
 
-  const verificationProviders = {
-    ...defaultVerificationProviders,
-    sendEmailOtp:
-      smtpHost && smtpFrom && Number.isInteger(smtpPort) && smtpPort > 0
-        ? createSmtpEmailSender({
-            host: smtpHost,
-            port: smtpPort,
-            user: process.env.SMTP_USER?.trim() || null,
-            pass: process.env.SMTP_PASS?.trim() || null,
-            from: smtpFrom,
-          })
-        : undefined,
+  const shutdown = () => {
+    server.close();
+    store.close();
+    process.exit(0);
   };
-
-  const app = createGatewayApp({
-    store,
-    hmacSecret,
-    initialSetupToken,
-    storageMode: 'local-dev',
-    verificationProviders,
-  });
-
-  const vite = await createViteServer({
-    server: { middlewareMode: true },
-    appType: 'spa',
-  });
-
-  app.use(vite.middlewares);
-
-  // Strictly bind loopback only in local dev mode so LAN peers cannot access setup.
-  app.listen(port, '127.0.0.1', () => {
-    console.log(`Exposure Audit Gateway (local dev mode) listening on http://127.0.0.1:${port}`);
-    console.log(
-      'Storage: .data/gateway-dev.json (set DATABASE_URL + NODE_ENV=production for PostgreSQL & strict pin enforcement).',
-    );
-  });
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 start().catch((err) => {
