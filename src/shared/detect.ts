@@ -1,4 +1,4 @@
-export type ScanInputType = 'domain' | 'email' | 'username';
+export type ScanInputType = 'domain' | 'email' | 'username' | 'phone';
 
 export interface DetectedInput {
   type: ScanInputType;
@@ -31,6 +31,30 @@ export function isPrivateIpLiteral(value: string): boolean {
 }
 
 /**
+ * Normalize a phone string to canonical compact digits (with leading "+" if present).
+ */
+export function normalizePhoneInput(raw: string, allowAuto = false): string | null {
+  const trimmed = raw.trim().replace(/^tel:/i, '').trim();
+  if (!trimmed || trimmed.includes('@')) return null;
+  if (IPV4_REGEX.test(trimmed)) return null;
+
+  const hasPlus = trimmed.startsWith('+');
+  const hasSeparators = /[\s()-]/.test(trimmed);
+  if (!/^[+\d\s().-]+$/.test(trimmed)) return null;
+
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return null;
+
+  if (allowAuto) {
+    // Auto-detect requires explicit +, phone separators, or 10-15 digits (not short numeric handles).
+    if (!hasPlus && !hasSeparators && digits.length < 10) return null;
+    if (!hasPlus && trimmed.includes('.')) return null;
+  }
+
+  return hasPlus ? `+${digits}` : digits;
+}
+
+/**
  * Strip URL scheme, credentials, path, query, and port when someone pastes a URL
  * into the single scan bar (e.g. "https://example.com/about" -> "example.com").
  */
@@ -47,7 +71,7 @@ function extractHostIfUrl(raw: string): string | null {
 export function detectScanInput(rawInput: string, forcedType?: ScanInputType): DetectedInput {
   const trimmed = rawInput.trim();
   if (!trimmed) {
-    throw new Error('Enter a domain, email address, or username.');
+    throw new Error('Enter a domain, email, username, or phone number.');
   }
   if (trimmed.length > 254) {
     throw new Error('Input is too long.');
@@ -79,6 +103,14 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     return { type: 'domain', value: candidate };
   }
 
+  if (forcedType === 'phone') {
+    const phone = normalizePhoneInput(trimmed, false);
+    if (!phone) {
+      throw new Error('Enter a valid phone number (7–15 digits, e.g. +14155552671).');
+    }
+    return { type: 'phone', value: phone };
+  }
+
   if (forcedType === 'username') {
     const handle = trimmed.replace(/^@+/, '');
     if (!USERNAME_REGEX.test(handle)) {
@@ -87,7 +119,7 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     return { type: 'username', value: handle };
   }
 
-  // Auto-detect order: email -> URL/domain -> username.
+  // Auto-detect order: email -> URL/domain -> phone -> username.
   if (trimmed.includes('@') && !trimmed.startsWith('@') && EMAIL_REGEX.test(trimmed.toLowerCase())) {
     const email = trimmed.toLowerCase();
     const domain = email.split('@')[1];
@@ -116,6 +148,11 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     }
   }
 
+  const autoPhone = normalizePhoneInput(trimmed, true);
+  if (autoPhone) {
+    return { type: 'phone', value: autoPhone };
+  }
+
   const handle = trimmed.replace(/^@+/, '');
   if (lower === 'localhost' || isPrivateIpLiteral(lower)) {
     throw new Error('Private, loopback, or local addresses cannot be scanned.');
@@ -124,7 +161,9 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     return { type: 'username', value: handle };
   }
 
-  throw new Error('Could not recognize input. Enter a domain (example.com), email (you@example.com), or username.');
+  throw new Error(
+    'Could not recognize input. Enter a domain (example.com), email, username, or phone (+14155552671).',
+  );
 }
 
 export function tryDetectScanInput(rawInput: string, forcedType?: ScanInputType): DetectedInput | null {

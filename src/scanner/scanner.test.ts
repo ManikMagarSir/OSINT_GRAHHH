@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { detectScanInput } from '../shared/detect';
-import { maskApiKey, normalizeAiBaseUrl, runAiOsintAgent } from './aiAgent';
+import { allowLocalAiBaseUrl, maskApiKey, normalizeAiBaseUrl, runAiOsintAgent, seedAiConfigFromEnv } from './aiAgent';
 import { createInstantScanApp } from './app';
 import { extractHtmlMediaMeta, extractPlatformProfile } from './emailAndUsername';
 import { inspectOsintEntity } from './osintInspect';
+import { parsePhoneIntelligence } from './osintToolsAdvanced';
 import {
   executeOsintTool,
   isBlockedIpAddress,
@@ -16,7 +17,9 @@ import {
   sanitizeExternalUrl,
 } from './osintTools';
 import { buildScanGraph, buildScanReport, renderScanMarkdown } from './scanReport';
+import { PostgresScanStore, type PgClientLike, type PgPoolLike } from './postgresStore';
 import { SqliteScanStore, type InstantFindingCandidate } from './sqliteStore';
+import { discoverWaybackArchive, toWaybackFindingCandidates } from './waybackDiscovery';
 
 test('detectScanInput auto-detects email, domain, URL, and username while blocking private IPs', () => {
   assert.deepEqual(detectScanInput('Alice@Example.COM'), { type: 'email', value: 'alice@example.com' });
@@ -55,7 +58,7 @@ test('SqliteScanStore persists scans/findings across reload, computes rescan dif
         {
           type: 'dmarc_missing',
           value: '_dmarc.example.com',
-          source: 'gateway:passive_dns',
+          source: 'scanner:passive_dns',
           confidence: 'verified',
           severity: 'high',
           status: 'open',
@@ -64,7 +67,7 @@ test('SqliteScanStore persists scans/findings across reload, computes rescan dif
         {
           type: 'http_csp_missing',
           value: 'example.com',
-          source: 'gateway:passive_http',
+          source: 'scanner:passive_http',
           confidence: 'verified',
           severity: 'medium',
           status: 'open',
@@ -90,7 +93,7 @@ test('SqliteScanStore persists scans/findings across reload, computes rescan dif
         {
           type: 'http_csp_missing',
           value: 'example.com',
-          source: 'gateway:passive_http',
+          source: 'scanner:passive_http',
           confidence: 'verified',
           severity: 'medium',
           status: 'open',
@@ -99,7 +102,7 @@ test('SqliteScanStore persists scans/findings across reload, computes rescan dif
         {
           type: 'http_hsts_missing',
           value: 'example.com',
-          source: 'gateway:passive_http',
+          source: 'scanner:passive_http',
           confidence: 'verified',
           severity: 'medium',
           status: 'open',
@@ -338,7 +341,7 @@ test('AI URL validation, key masking, and OSINT tool SSRF guards work strictly',
   assert.equal(rec.ok, true);
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0].url, null);
-  assert.equal(OSINT_TOOLS_METADATA.length, 13);
+  assert.equal(OSINT_TOOLS_METADATA.length, 24);
 
   // Shodan InternetDB blocks private IP and parses public IP ports/CVEs.
   const shodanBlocked = await executeOsintTool(
@@ -542,7 +545,7 @@ test('runAiOsintAgent executes multi-turn OpenAI tool calls and API keeps API ke
 
   try {
     const toolsRes = (await fetch(`${baseUrl}/api/ai/tools`).then((r) => r.json())) as { tools: unknown[] };
-    assert.equal(toolsRes.tools.length, 13);
+    assert.equal(toolsRes.tools.length, 24);
 
     const saveRes = (await fetch(`${baseUrl}/api/ai/config`, {
       method: 'PUT',
@@ -771,3 +774,482 @@ test('first-scan OSINT profile/image extraction, SQLite persistence, and /api/os
     store.close();
   }
 });
+
+test('phone detection, web scraper, open-web search, Wayback snapshot, PGP, phone OSINT, and connected graph work', async () => {
+  assert.deepEqual(detectScanInput('+1 (415) 555-2671'), { type: 'phone', value: '+14155552671' });
+  assert.deepEqual(detectScanInput('9841234567'), { type: 'phone', value: '9841234567' });
+  assert.equal(parsePhoneIntelligence('+9779841234567')?.countryName, 'Nepal');
+
+  const recorded: InstantFindingCandidate[] = [];
+  const advMockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('person.example/about')) {
+      return new Response(
+        `<html><head>
+          <title>Jane Doe - Notes</title>
+          <meta name="google-site-verification" content="verify-abc-123" />
+          <link rel="me" href="https://mastodon.social/@janedoe" />
+        </head><body>
+          <script>gtag('config', 'G-TEST123456');</script>
+          <a href="mailto:jane@person.example">Email</a>
+          <a href="tel:+14155552671">Call</a>
+          <p>Reach old@archive.example or dev [at] oldcorp [dot] org</p>
+          <a href="https://github.com/janedoe">GH</a>
+        </body></html>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    if (url.includes('html.duckduckgo.com')) {
+      return new Response(
+        `<div class="result"><a class="result__a" href="https://directory.example/jane">Jane Doe Listing - +1-415-555-2671</a><a class="result__snippet">Contact jane@person.example at Example Co</a></div>
+         <div class="result"><a class="result__a" href="https://noise.example/unrelated">Unrelated fuzzy page</a><a class="result__snippet">No matching digits here</a></div>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    if (url.includes('web.archive.org/cdx')) {
+      return new Response(
+        JSON.stringify([
+          ['timestamp', 'original', 'statuscode'],
+          ['20190401120000', 'https://person.example/', '200'],
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('web.archive.org/web/20190401120000id_')) {
+      return new Response(
+        '<html><body>Forgotten footer: legacy@person.example · +1 415-555-0199</body></html>',
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    if (url.includes('keyserver.ubuntu.com')) {
+      return new Response(
+        'info:1:1\npub:ABCD1234EFGH5678:1:4096:1577836800::\nuid:Jane%20Doe%20%3Clegacy%40oldcorp.org%3E:1577836800::\n',
+        { status: 200, headers: { 'content-type': 'text/plain' } },
+      );
+    }
+    if (url.includes('hacker-news.firebaseio.com/v0/user/')) {
+      return new Response(
+        JSON.stringify({ id: 'janedoe', karma: 420, created: 1600000000, about: 'Founder at person.example (jane@person.example)', submitted: [101] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('hacker-news.firebaseio.com/v0/item/101')) {
+      return new Response(
+        JSON.stringify({ id: 101, type: 'story', title: 'Show HN: My Tool', url: 'https://person.example/tool', time: 1700000000 }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const scraped = await executeOsintTool(
+    'web_scraper_extract',
+    { url: 'https://person.example/about' },
+    { recordFinding: (c) => recorded.push(c), fetchImpl: advMockFetch },
+  );
+  assert.equal(scraped.ok, true);
+  assert.ok((scraped.data.emails as string[]).includes('jane@person.example'));
+  assert.ok((scraped.data.emails as string[]).includes('dev@oldcorp.org'));
+  assert.ok((scraped.data.phones as string[]).includes('+14155552671'));
+  assert.ok((scraped.data.trackerIds as string[]).includes('G-TEST123456'));
+
+  const waybackSnap = await executeOsintTool(
+    'wayback_page_snapshot',
+    { url: 'https://person.example/' },
+    { recordFinding: (c) => recorded.push(c), fetchImpl: advMockFetch },
+  );
+  assert.equal(waybackSnap.ok, true);
+  assert.ok((waybackSnap.data.emails as string[]).includes('legacy@person.example'));
+
+  const pgpRes = await executeOsintTool(
+    'pgp_keyserver_lookup',
+    { query: 'legacy@oldcorp.org' },
+    { recordFinding: (c) => recorded.push(c), fetchImpl: advMockFetch },
+  );
+  assert.equal(pgpRes.ok, true);
+  assert.equal((pgpRes.data.emails as string[])[0], 'legacy@oldcorp.org');
+
+  const phoneRes = await executeOsintTool(
+    'phone_osint_lookup',
+    { phone: '+1 (415) 555-2671' },
+    { recordFinding: (c) => recorded.push(c), fetchImpl: advMockFetch },
+  );
+  assert.equal(phoneRes.ok, true);
+  assert.ok((phoneRes.data.linkedDomains as string[]).includes('directory.example'));
+  assert.ok(!(phoneRes.data.linkedDomains as string[]).includes('noise.example'));
+  assert.ok((phoneRes.data.linkedEmails as string[]).includes('jane@person.example'));
+
+  const hnRes = await executeOsintTool(
+    'hackernews_osint_lookup',
+    { username: 'janedoe' },
+    { recordFinding: (c) => recorded.push(c), fetchImpl: advMockFetch },
+  );
+  assert.equal(hnRes.ok, true);
+  assert.equal((hnRes.data.aboutEmails as string[])[0], 'jane@person.example');
+
+  // Verify SQLite persists phone scans + connected graph creates secondary nodes.
+  const store = new SqliteScanStore(':memory:');
+  const phoneScan = store.createScan('phone', '+14155552671', new Date(), 'ai');
+  const saved = store.completeScan(phoneScan.id, 'phone', '+14155552671', [
+    {
+      type: 'phone_web_mention',
+      value: 'https://directory.example/jane',
+      source: 'ai:agent',
+      confidence: 'high',
+      severity: 'medium',
+      status: 'open',
+      platform: 'directory.example',
+      url: 'https://directory.example/jane',
+      metadata: {
+        emails: ['jane@person.example'],
+        links: [{ label: 'Site', url: 'https://person.example/' }],
+      },
+    },
+  ]);
+  const graph = buildScanGraph(saved.scan, saved.findings);
+  assert.ok(graph.nodes.some((n) => n.id === 'entity:email:jane@person.example'));
+  assert.ok(graph.nodes.some((n) => n.sublabel === 'person.example'));
+  store.close();
+});
+
+test('Wayback Machine discovery handles domain & username archives, leaked files, unknown errors, and snapshot inspect', async () => {
+  const wbFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('*.example.com')) {
+      return new Response(
+        JSON.stringify([
+          ['original', 'timestamp', 'statuscode', 'mimetype'],
+          ['https://example.com/.env', '20240501120000', '200', 'text/plain'],
+          ['https://example.com/db/dump.sql', '20230315080000', '200', 'application/sql'],
+          ['https://example.com/about.html', '20250101000000', '200', 'text/html'],
+          ['http://127.0.0.1/internal', '20250101000000', '200', 'text/plain'],
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('github.com%2Foctocat%2F*') || url.includes('github.com/octocat')) {
+      return new Response(
+        JSON.stringify([
+          ['original', 'timestamp', 'statuscode', 'mimetype'],
+          ['https://github.com/octocat/.env.local', '20220202101010', '200', 'text/plain'],
+          ['https://github.com/octocat/notes', '20210101000000', '200', 'text/html'],
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('web.archive.org/cdx') && url.includes('ratelimit.example')) {
+      return new Response('Too many requests', { status: 429 });
+    }
+    if (url.includes('web.archive.org/cdx')) {
+      return new Response(JSON.stringify([['original', 'timestamp', 'statuscode', 'mimetype']]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('web.archive.org/web/20250101000000id_/https://example.com/about.html')) {
+      return new Response(
+        '<html><title>Legacy About</title><body>Contact oldowner@example.com</body></html>',
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  // Domain discovery classifies leaks vs snapshots and drops private IPs.
+  const domWb = await discoverWaybackArchive({ target: 'example.com', type: 'domain', fetchImpl: wbFetch });
+  assert.equal(domWb.status, 'ok');
+  assert.equal(domWb.totalReturned, 3);
+  assert.equal(domWb.leakedCount, 2);
+  assert.equal(domWb.snapshotCount, 1);
+  assert.equal(domWb.leakedFiles[0].snapshotUrl, 'https://web.archive.org/web/20240501120000/https://example.com/.env');
+
+  const domCandidates = toWaybackFindingCandidates(domWb);
+  assert.equal(domCandidates.filter((c) => c.type === 'wayback_leaked_file').length, 2);
+  assert.equal(domCandidates.filter((c) => c.type === 'wayback_archived_page').length, 1);
+
+  // Username discovery across public prefixes finds leaked files and historical snapshots.
+  const userWb = await discoverWaybackArchive({ target: '@octocat', type: 'username', fetchImpl: wbFetch });
+  assert.equal(userWb.status, 'ok');
+  assert.equal(userWb.target, 'octocat');
+  assert.equal(userWb.leakedCount, 1);
+  assert.equal(userWb.snapshotCount, 1);
+
+  // AI tool accepts username too.
+  const userTool = await executeOsintTool(
+    'wayback_archive_lookup',
+    { username: 'octocat' },
+    { recordFinding: () => {}, fetchImpl: wbFetch },
+  );
+  assert.equal(userTool.ok, true);
+  assert.equal(userTool.data.targetType, 'username');
+  assert.equal(userTool.data.leakedCount, 1);
+
+  // HTTP 429 reports status: 'unknown' honestly.
+  const rateLimited = await discoverWaybackArchive({ target: 'ratelimit.example', type: 'domain', fetchImpl: wbFetch });
+  assert.equal(rateLimited.status, 'unknown');
+  assert.equal(toWaybackFindingCandidates(rateLimited)[0]?.status, 'unknown');
+
+  // Snapshot inspection parses Wayback snapshot URL directly.
+  const snapInspect = await inspectOsintEntity(
+    {
+      platform: 'wayback',
+      value: 'https://example.com/about.html',
+      url: 'https://web.archive.org/web/20250101000000/https://example.com/about.html',
+    },
+    wbFetch,
+  );
+  assert.equal(snapInspect.ok, true);
+  assert.equal(snapInspect.kind, 'wayback');
+  assert.equal(snapInspect.emails[0]?.email, 'oldowner@example.com');
+
+  // Express API /api/wayback/discover rejects private IPs and serves valid discovery.
+  const store = new SqliteScanStore(':memory:');
+  const app = createInstantScanApp({
+    store,
+    waybackDiscover: (opts) => discoverWaybackArchive({ ...opts, fetchImpl: wbFetch }),
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const blocked = await fetch(`${baseUrl}/api/wayback/discover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: '127.0.0.1' }),
+    });
+    assert.equal(blocked.status, 400);
+
+    const ok = await fetch(`${baseUrl}/api/wayback/discover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'octocat', type: 'username' }),
+    });
+    assert.equal(ok.status, 200);
+    const body = (await ok.json()) as { targetType: string; leakedCount: number };
+    assert.equal(body.targetType, 'username');
+    assert.equal(body.leakedCount, 1);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    store.close();
+  }
+});
+
+test('PostgresScanStore uses strictly parameterized queries, transactions, and keeps rescan diffs + AI config', async () => {
+  // Lightweight in-memory mock implementing pg Pool query semantics for parameterized SQL verification.
+  const scans: Array<Record<string, unknown>> = [];
+  const findings: Array<Record<string, unknown>> = [];
+  const aiConfigs: Array<Record<string, unknown>> = [];
+  const aiRuns: Array<Record<string, unknown>> = [];
+  const recordedQueries: Array<{ text: string; params: readonly unknown[] | undefined }> = [];
+
+  const execSql = async (text: string, params?: readonly unknown[]) => {
+    recordedQueries.push({ text, params });
+    const sql = text.replace(/\s+/g, ' ').trim();
+    if (sql.startsWith('CREATE TABLE') || sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+      return { rows: [], rowCount: 0, command: 'OK', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('INSERT INTO scans')) {
+      const [id, inputValue, inputType, mode, startedAt] = params as string[];
+      scans.push({
+        id,
+        input_value: inputValue,
+        input_type: inputType,
+        mode,
+        status: 'running',
+        summary_json: null,
+        error: null,
+        started_at: startedAt,
+        finished_at: null,
+      });
+      return { rows: [], rowCount: 1, command: 'INSERT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('SELECT id FROM scans WHERE input_type')) {
+      const [inputType, inputValue, excludeId] = params as string[];
+      const match = scans
+        .filter(
+          (s) =>
+            s.input_type === inputType &&
+            s.input_value === inputValue &&
+            s.status === 'completed' &&
+            s.id !== excludeId,
+        )
+        .sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)))[0];
+      return { rows: match ? [{ id: match.id }] : [], rowCount: match ? 1 : 0, command: 'SELECT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('SELECT * FROM findings WHERE scan_id = $1')) {
+      const [scanId] = params as string[];
+      const rows = findings.filter((f) => f.scan_id === scanId);
+      return { rows, rowCount: rows.length, command: 'SELECT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('INSERT INTO findings')) {
+      const [
+        id, scanId, inputValue, inputType, type, value, source,
+        confidence, severity, status, platform, url, imageUrl, metadataJson,
+        evidence, fixStep, riskNote, firstSeen, lastSeen, updatedAt,
+      ] = params as unknown[];
+      findings.push({
+        id, scan_id: scanId, input_value: inputValue, input_type: inputType, type, value, source,
+        confidence, severity, status, platform, url, image_url: imageUrl, metadata_json: metadataJson,
+        evidence, fix_step: fixStep, risk_note: riskNote, first_seen: firstSeen, last_seen: lastSeen, updated_at: updatedAt,
+      });
+      return { rows: [], rowCount: 1, command: 'INSERT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith("UPDATE scans SET status = 'completed'")) {
+      const [summaryJson, finishedAt, id] = params as string[];
+      const row = scans.find((s) => s.id === id)!;
+      row.status = 'completed';
+      row.summary_json = summaryJson;
+      row.finished_at = finishedAt;
+      return { rows: [row], rowCount: 1, command: 'UPDATE', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('UPDATE findings SET status = $1')) {
+      const [status, riskNote, updatedAt, id] = params as [string, string | null, string, string];
+      const row = findings.find((f) => f.id === id);
+      if (!row) return { rows: [], rowCount: 0, command: 'UPDATE', oid: 0, fields: [] };
+      row.status = status;
+      row.risk_note = riskNote;
+      row.updated_at = updatedAt;
+      return { rows: [row], rowCount: 1, command: 'UPDATE', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('SELECT * FROM scans ORDER BY')) {
+      const [limit] = params as [number];
+      const rows = [...scans]
+        .sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)))
+        .slice(0, limit);
+      return { rows, rowCount: rows.length, command: 'SELECT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('SELECT * FROM scans WHERE id = $1')) {
+      const [id] = params as [string];
+      const row = scans.find((s) => s.id === id);
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0, command: 'SELECT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('INSERT INTO ai_config')) {
+      const [baseUrl, model, apiKey, updatedAt] = params as string[];
+      aiConfigs.splice(0, aiConfigs.length, { id: 'default', base_url: baseUrl, model, api_key: apiKey, updated_at: updatedAt });
+      return { rows: [], rowCount: 1, command: 'INSERT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('SELECT base_url, model, api_key, updated_at FROM ai_config')) {
+      return { rows: [...aiConfigs], rowCount: aiConfigs.length, command: 'SELECT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('INSERT INTO scan_ai_runs')) {
+      const [scanId, model, baseUrl, summary, toolCallsJson, steps, createdAt] = params as unknown[];
+      aiRuns.push({ scan_id: scanId, model, base_url: baseUrl, summary, tool_calls_json: toolCallsJson, steps, created_at: createdAt });
+      return { rows: [], rowCount: 1, command: 'INSERT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('SELECT * FROM scan_ai_runs')) {
+      const [scanId] = params as [string];
+      const row = aiRuns.find((r) => r.scan_id === scanId);
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0, command: 'SELECT', oid: 0, fields: [] };
+    }
+    return { rows: [], rowCount: 0, command: 'OK', oid: 0, fields: [] };
+  };
+
+  const mockPool: PgPoolLike = {
+    query: execSql as PgPoolLike['query'],
+    connect: async (): Promise<PgClientLike> => ({
+      query: execSql as PgClientLike['query'],
+      release: () => {},
+    }),
+    end: async () => {},
+  };
+
+  const pgStore = new PostgresScanStore(mockPool, 1, 0);
+  await pgStore.init();
+  assert.equal(pgStore.backend, 'postgres');
+
+  const scan1 = await pgStore.createScan('domain', 'pgtest.example', new Date('2026-12-30T10:00:00Z'));
+  const done1 = await pgStore.completeScan(scan1.id, 'domain', 'pgtest.example', [
+    {
+      type: 'wayback_leaked_file',
+      value: 'https://pgtest.example/.env',
+      source: 'scanner:wayback_cdx',
+      confidence: 'medium',
+      severity: 'high',
+      status: 'open',
+      platform: 'wayback',
+    },
+  ]);
+  assert.deepEqual(done1.summary, { totalCount: 1, newCount: 1, persistedCount: 0, resolvedCount: 0 });
+  await pgStore.updateFindingTriage(done1.findings[0].id, 'accepted', 'False positive rotated');
+
+  const scan2 = await pgStore.createScan('domain', 'pgtest.example', new Date('2026-12-30T11:00:00Z'));
+  const done2 = await pgStore.completeScan(scan2.id, 'domain', 'pgtest.example', [
+    {
+      type: 'wayback_leaked_file',
+      value: 'https://pgtest.example/.env',
+      source: 'scanner:wayback_cdx',
+      confidence: 'medium',
+      severity: 'high',
+      status: 'open',
+      platform: 'wayback',
+    },
+  ]);
+  assert.equal(done2.findings[0].status, 'accepted');
+  assert.equal(done2.findings[0].riskNote, 'False positive rotated');
+  assert.equal((await pgStore.listScans()).length, 2);
+
+  // Confirm user input never appeared verbatim in SQL text (all parameterized via $1, $2...).
+  assert.equal(recordedQueries.some((q) => q.text.includes('pgtest.example') || q.text.includes('False positive')), false);
+
+  // Verify Express /healthz reports postgres storage backend.
+  const app = createInstantScanApp({ store: pgStore });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  try {
+    const health = (await fetch(`http://127.0.0.1:${addr.port}/healthz`).then((r) => r.json())) as { storage: string };
+    assert.equal(health.storage, 'postgres');
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    await pgStore.close();
+  }
+});
+
+test('plug-and-play local AI defaults, Docker host support, and optional env seeding work safely', async () => {
+  const prevFlag = process.env.ALLOW_LOCAL_AI_BASE_URL;
+  delete process.env.ALLOW_LOCAL_AI_BASE_URL;
+  try {
+    assert.equal(allowLocalAiBaseUrl(), true);
+    assert.equal(normalizeAiBaseUrl('http://127.0.0.1:11434/v1'), 'http://127.0.0.1:11434/v1');
+    assert.equal(normalizeAiBaseUrl('http://host.docker.internal:11434/v1'), 'http://host.docker.internal:11434/v1');
+    assert.throws(() => normalizeAiBaseUrl('http://metadata.google.internal/v1'));
+    assert.throws(() => normalizeAiBaseUrl('http://169.254.169.254/latest'));
+
+    process.env.ALLOW_LOCAL_AI_BASE_URL = 'false';
+    assert.equal(allowLocalAiBaseUrl(), false);
+    assert.throws(() => normalizeAiBaseUrl('http://host.docker.internal:11434/v1'));
+  } finally {
+    if (prevFlag === undefined) {
+      delete process.env.ALLOW_LOCAL_AI_BASE_URL;
+    } else {
+      process.env.ALLOW_LOCAL_AI_BASE_URL = prevFlag;
+    }
+  }
+
+  const store = new SqliteScanStore(':memory:');
+  try {
+    assert.equal(await seedAiConfigFromEnv(store, {}), false);
+    const seeded = await seedAiConfigFromEnv(store, {
+      AI_BASE_URL: 'http://127.0.0.1:11434/v1/',
+      AI_MODEL: 'llama3.2',
+    });
+    assert.equal(seeded, true);
+    const cfg = store.getAiConfig();
+    assert.equal(cfg?.baseUrl, 'http://127.0.0.1:11434/v1');
+    assert.equal(cfg?.model, 'llama3.2');
+
+    // Never overwrite user-saved config on subsequent restarts.
+    const overwritten = await seedAiConfigFromEnv(store, {
+      AI_BASE_URL: 'https://api.openai.com/v1',
+      AI_MODEL: 'gpt-4.1-mini',
+    });
+    assert.equal(overwritten, false);
+    assert.equal(store.getAiConfig()?.model, 'llama3.2');
+  } finally {
+    store.close();
+  }
+});
+

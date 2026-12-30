@@ -43,7 +43,7 @@ export interface FindingMetadata {
 
 export interface OsintInspectResult {
   ok: boolean;
-  kind: 'github' | 'profile' | 'email' | 'domain' | 'url';
+  kind: 'github' | 'profile' | 'email' | 'domain' | 'phone' | 'wayback' | 'url';
   title: string;
   subtitle: string | null;
   imageUrl: string | null;
@@ -175,6 +175,33 @@ export interface OsintToolInfo {
     properties?: Record<string, { type?: string; description?: string; enum?: string[] }>;
     required?: string[];
   };
+}
+
+export interface WaybackEntry {
+  url: string;
+  snapshotUrl: string;
+  timestamp: string;
+  archivedAt: string;
+  statusCode: string;
+  mimeType: string;
+  category: 'leaked_file' | 'snapshot';
+  leakedReason: string | null;
+  riskLevel: 'high' | 'medium' | 'info';
+  platform: string | null;
+}
+
+export interface WaybackDiscoveryResult {
+  target: string;
+  targetType: 'domain' | 'username';
+  status: 'ok' | 'unknown';
+  totalReturned: number;
+  leakedCount: number;
+  snapshotCount: number;
+  entries: WaybackEntry[];
+  leakedFiles: WaybackEntry[];
+  archivedSnapshots: WaybackEntry[];
+  checkedPrefixes: string[];
+  error?: string;
 }
 
 async function request<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
@@ -333,6 +360,12 @@ export const scanApi = {
       body: payload,
     }),
   listAiTools: () => request<{ tools: OsintToolInfo[] }>('/api/ai/tools'),
+  getHealth: () => request<{ status: string; storage: 'sqlite' | 'postgres' }>('/healthz'),
+  discoverWayback: (input: string, type?: 'domain' | 'username', limit = 120) =>
+    request<WaybackDiscoveryResult>('/api/wayback/discover', {
+      method: 'POST',
+      body: type ? { input, type, limit } : { input, limit },
+    }),
   inspectEntity: (payload: {
     platform?: string | null;
     inputType?: ScanInputType | null;

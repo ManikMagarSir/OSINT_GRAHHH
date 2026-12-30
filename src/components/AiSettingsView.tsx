@@ -6,6 +6,9 @@ const PRESETS = [
   { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4.1-mini' },
   { label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
   { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { label: 'Ollama (Local)', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.2' },
+  { label: 'Ollama (Docker)', baseUrl: 'http://host.docker.internal:11434/v1', model: 'llama3.2' },
+  { label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model' },
 ] as const;
 
 interface AiSettingsViewProps {
@@ -43,7 +46,7 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
       });
       setApiKey('');
       onConfigChange(saved);
-      setStatusMessage(`Saved ${saved.model} on local SQLite. Your API key stays on the server.`);
+      setStatusMessage(`Saved ${saved.model} on the server database. Your API key stays on the server.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save AI settings.');
     } finally {
@@ -97,7 +100,7 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100">AI investigator</h1>
           <p className="text-sm text-slate-400 max-w-3xl">
-            Connect any OpenAI-compatible API endpoint so the model can autonomously choose OSINT tools, follow leads, and write findings straight into SQLite.
+            Connect any OpenAI-compatible API endpoint so the model can autonomously choose OSINT tools, follow leads, and save findings to the server database.
           </p>
         </div>
 
@@ -175,7 +178,7 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
               placeholder={
                 config?.hasApiKey
                   ? 'Leave blank to keep the saved key, or paste a new one'
-                  : 'sk-… (stored server-side in SQLite, never sent back to browser)'
+                  : 'Optional for local LLMs; sk-… stored server-side and never returned to browser'
               }
               className="w-full h-10 px-3 bg-[#0b0f17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-600"
             />
@@ -225,10 +228,10 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
           </div>
 
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            For remote APIs, use HTTPS. API keys are saved only inside your local SQLite database and masked in API responses.
+            For remote APIs, use HTTPS. API keys are saved only inside the server database and masked in API responses.
             {config?.allowLocalBaseUrl
-              ? ' Local HTTP endpoints (Ollama / LM Studio) are enabled on this server.'
-              : ' To use local Ollama or LM Studio, set ALLOW_LOCAL_AI_BASE_URL=true when starting the server.'}
+              ? ' Local & Docker-host HTTP endpoints (Ollama / LM Studio / host.docker.internal) work out of the box with no API key required.'
+              : ' Local HTTP AI endpoints are disabled on this server (ALLOW_LOCAL_AI_BASE_URL=false).'}
           </p>
         </form>
       </section>

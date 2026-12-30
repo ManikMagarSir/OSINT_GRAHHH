@@ -9,9 +9,12 @@ import {
   collectDnsSnapshot,
   collectDnssecAndWildcardSnapshot,
   runPassiveDomainAudit,
-} from '../gateway/passiveDomainAudit';
+} from './passiveDomainAudit';
 import { isPrivateIpLiteral } from '../shared/detect';
+import { executeOsintTool } from './osintTools';
+import { parsePhoneIntelligence } from './osintToolsAdvanced';
 import type { FindingMetadata, InstantFindingCandidate } from './sqliteStore';
+import { discoverWaybackArchive, toWaybackFindingCandidates } from './waybackDiscovery';
 
 const ROLE_ACCOUNT_LOCAL_PARTS = new Set([
   'admin',
@@ -783,43 +786,57 @@ export async function runEmailExposureAudit(email: string): Promise<InstantFindi
 export async function runUsernameExposureAudit(username: string): Promise<InstantFindingCandidate[]> {
   const handle = username.trim().replace(/^@+/, '');
 
-  const results = await Promise.all(
-    USERNAME_PLATFORMS.map(async (probe): Promise<InstantFindingCandidate | null> => {
-      const targetUrl = probe.probeUrl ? probe.probeUrl(handle) : probe.profileUrl(handle);
-      const profileUrl = probe.profileUrl(handle);
-      try {
-        const { status, body } = await fetchWithTimeout(targetUrl, probe.method ?? 'GET', {
-          accept: probe.accept,
-        });
-        const verdict = probe.isFound
-          ? probe.isFound(status, body)
-          : status === 200
-            ? true
-            : status === 404
-              ? false
-              : 'unknown';
+  const [results, waybackRes] = await Promise.all([
+    Promise.all(
+      USERNAME_PLATFORMS.map(async (probe): Promise<InstantFindingCandidate | null> => {
+        const targetUrl = probe.probeUrl ? probe.probeUrl(handle) : probe.profileUrl(handle);
+        const profileUrl = probe.profileUrl(handle);
+        try {
+          const { status, body } = await fetchWithTimeout(targetUrl, probe.method ?? 'GET', {
+            accept: probe.accept,
+          });
+          const verdict = probe.isFound
+            ? probe.isFound(status, body)
+            : status === 200
+              ? true
+              : status === 404
+                ? false
+                : 'unknown';
 
-        if (verdict === true) {
-          const extracted = probe.extractProfile ? probe.extractProfile(body, handle) : null;
-          return {
-            type: 'username_profile_found',
-            value: profileUrl,
-            source: `scanner:username_${probe.platform}`,
-            confidence: 'medium',
-            severity: 'low',
-            status: 'open',
-            platform: probe.platform,
-            url: profileUrl,
-            imageUrl: extracted?.imageUrl ?? null,
-            metadata: extracted?.metadata ?? null,
-            evidence: extracted?.evidence ?? null,
-          };
-        }
+          if (verdict === true) {
+            const extracted = probe.extractProfile ? probe.extractProfile(body, handle) : null;
+            return {
+              type: 'username_profile_found',
+              value: profileUrl,
+              source: `scanner:username_${probe.platform}`,
+              confidence: 'medium',
+              severity: 'low',
+              status: 'open',
+              platform: probe.platform,
+              url: profileUrl,
+              imageUrl: extracted?.imageUrl ?? null,
+              metadata: extracted?.metadata ?? null,
+              evidence: extracted?.evidence ?? null,
+            };
+          }
 
-        if (verdict === 'unknown') {
+          if (verdict === 'unknown') {
+            return {
+              type: 'username_check_unknown',
+              value: `${probe.platform} returned HTTP ${status} (blocked or rate-limited — not marked absent)`,
+              source: `scanner:username_${probe.platform}`,
+              confidence: 'unknown',
+              severity: 'info',
+              status: 'unknown',
+              platform: probe.platform,
+            };
+          }
+
+          return null;
+        } catch {
           return {
             type: 'username_check_unknown',
-            value: `${probe.platform} returned HTTP ${status} (blocked or rate-limited — not marked absent)`,
+            value: `${probe.platform} timed out or could not be reached`,
             source: `scanner:username_${probe.platform}`,
             confidence: 'unknown',
             severity: 'info',
@@ -827,21 +844,10 @@ export async function runUsernameExposureAudit(username: string): Promise<Instan
             platform: probe.platform,
           };
         }
-
-        return null;
-      } catch {
-        return {
-          type: 'username_check_unknown',
-          value: `${probe.platform} timed out or could not be reached`,
-          source: `scanner:username_${probe.platform}`,
-          confidence: 'unknown',
-          severity: 'info',
-          status: 'unknown',
-          platform: probe.platform,
-        };
-      }
-    }),
-  );
+      }),
+    ),
+    discoverWaybackArchive({ target: handle, type: 'username', limit: 80 }).catch(() => null),
+  ]);
 
   const findings = results.filter((r): r is InstantFindingCandidate => r !== null);
   if (findings.length === 0) {
@@ -855,17 +861,116 @@ export async function runUsernameExposureAudit(username: string): Promise<Instan
       platform: null,
     });
   }
+  if (waybackRes) {
+    findings.push(...toWaybackFindingCandidates(waybackRes));
+  }
+  return findings;
+}
+
+export async function runPhoneExposureAudit(phone: string): Promise<InstantFindingCandidate[]> {
+  const intel = parsePhoneIntelligence(phone);
+  if (!intel) {
+    return [
+      {
+        type: 'phone_invalid',
+        value: `Invalid phone number format: ${phone}`,
+        source: 'scanner:phone',
+        confidence: 'unknown',
+        severity: 'info',
+        status: 'unknown',
+        platform: 'phone',
+      },
+    ];
+  }
+
+  const findings: InstantFindingCandidate[] = [
+    {
+      type: 'phone_region_intel',
+      value: `${intel.normalized} · ${intel.countryName}`,
+      source: 'scanner:phone_e164',
+      confidence: 'verified',
+      severity: 'info',
+      status: 'open',
+      platform: 'phone',
+      evidence: `Timezone hint: ${intel.timezoneHint} · Variants: ${intel.searchVariants.join(', ')}`,
+      metadata: {
+        displayName: intel.normalized,
+        location: intel.countryName,
+        bio: `Timezone: ${intel.timezoneHint}. Public messaging pivots available below.`,
+        links: intel.messagingLinks.map((m) => ({ label: m.platform, url: m.url })),
+      },
+    },
+  ];
+
+  const toolRes = await executeOsintTool(
+    'phone_osint_lookup',
+    { phone: intel.normalized },
+    { recordFinding: () => {} },
+  );
+
+  const mentions = (toolRes.data.publicMentions ?? []) as Array<{
+    title: string;
+    url: string;
+    domain: string;
+    snippet: string;
+  }>;
+
+  if (mentions.length > 0) {
+    for (const m of mentions.slice(0, 8)) {
+      findings.push({
+        type: 'phone_web_mention',
+        value: m.url,
+        source: 'scanner:phone_web_search',
+        confidence: 'medium',
+        severity: 'low',
+        status: 'open',
+        platform: m.domain,
+        url: m.url,
+        evidence: `${m.title}${m.snippet ? ` — ${m.snippet}` : ''}`.slice(0, 260),
+        metadata: {
+          displayName: m.title,
+          bio: m.snippet,
+          website: m.url,
+        },
+      });
+    }
+  } else if (toolRes.data.webSearchStatus === 'unknown') {
+    findings.push({
+      type: 'phone_search_unknown',
+      value: 'Public web search was rate-limited or blocked — caller mentions unverified (unknown)',
+      source: 'scanner:phone_web_search',
+      confidence: 'unknown',
+      severity: 'info',
+      status: 'unknown',
+      platform: 'search',
+    });
+  }
+
+  findings.push({
+    type: 'phone_caller_id_unverified',
+    value: 'Private caller-ID (Truecaller/carrier HLR) requires private API credentials — not guessed',
+    source: 'scanner:phone_policy',
+    confidence: 'verified',
+    severity: 'info',
+    status: 'unknown',
+    platform: 'phone',
+  });
+
   return findings;
 }
 
 export async function runInstantAudit(
-  type: 'domain' | 'email' | 'username',
+  type: 'domain' | 'email' | 'username' | 'phone',
   value: string,
 ): Promise<InstantFindingCandidate[]> {
+  if (type === 'phone') {
+    return runPhoneExposureAudit(value);
+  }
   if (type === 'domain') {
-    const [domainFindings, siteProfile] = await Promise.all([
+    const [domainFindings, siteProfile, waybackRes] = await Promise.all([
       runPassiveDomainAudit(value),
       collectSiteProfileFinding(value),
+      discoverWaybackArchive({ target: value, type: 'domain', limit: 120 }).catch(() => null),
     ]);
     const mapped: InstantFindingCandidate[] = domainFindings.map((f) => {
       if (f.type === 'bimi_present') {
@@ -884,6 +989,9 @@ export async function runInstantAudit(
     });
     if (siteProfile) {
       mapped.unshift(siteProfile);
+    }
+    if (waybackRes) {
+      mapped.push(...toWaybackFindingCandidates(waybackRes));
     }
     return mapped;
   }

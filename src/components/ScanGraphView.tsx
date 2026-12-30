@@ -64,7 +64,7 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-5 items-start">
         <div className="lg:col-span-3 border border-slate-800 bg-[#0b0f17] overflow-hidden">
           <svg
-            viewBox="0 0 840 460"
+            viewBox="0 0 960 560"
             className="w-full h-auto block"
             role="img"
             aria-label="Exposure relationship graph"

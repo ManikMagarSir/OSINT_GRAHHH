@@ -22,6 +22,14 @@ interface OsintMediaCardsProps {
 }
 
 function getDisplayTitle(f: RankedScanFinding): string {
+  if (f.type === 'wayback_leaked_file' || f.type === 'wayback_archived_page') {
+    try {
+      const parsed = new URL(f.metadata?.website || f.value);
+      return `${parsed.hostname}${parsed.pathname}${parsed.search}`.slice(0, 72);
+    } catch {
+      return f.value;
+    }
+  }
   if (f.metadata?.displayName) return f.metadata.displayName;
   if (f.platform === 'website' && f.metadata?.pageTitle) return f.metadata.pageTitle;
   if (f.platform && f.type === 'username_profile_found') return f.platform;
@@ -29,6 +37,8 @@ function getDisplayTitle(f: RankedScanFinding): string {
 }
 
 function getMonogram(f: RankedScanFinding): string {
+  if (f.type === 'wayback_leaked_file') return 'WB!';
+  if (f.type === 'wayback_archived_page') return 'WB';
   const source = f.metadata?.displayName || f.platform || f.value || '?';
   return source.trim().slice(0, 2).toUpperCase();
 }
@@ -86,14 +96,30 @@ export function OsintMediaCards({
   const [inspectData, setInspectData] = useState<OsintInspectResult | null>(null);
   const inspectorRef = useRef<HTMLElement | null>(null);
 
-  const cards = findings.filter(
-    (f) =>
-      f.type === 'username_profile_found' ||
-      f.type === 'email_gravatar_public' ||
-      f.type === 'domain_site_profile' ||
-      f.type === 'bimi_present' ||
-      Boolean(f.imageUrl),
-  );
+  const cards = findings
+    .filter(
+      (f) =>
+        f.type === 'username_profile_found' ||
+        f.type === 'email_gravatar_public' ||
+        f.type === 'domain_site_profile' ||
+        f.type === 'bimi_present' ||
+        f.type === 'phone_region_intel' ||
+        f.type === 'phone_web_mention' ||
+        f.type === 'wayback_leaked_file' ||
+        f.type === 'wayback_archived_page' ||
+        Boolean(f.imageUrl) ||
+        Boolean(f.metadata?.links?.length || f.metadata?.emails?.length),
+    )
+    .sort((a, b) => {
+      const score = (f: RankedScanFinding): number => {
+        if (f.type === 'phone_region_intel' || f.type === 'domain_site_profile' || f.type === 'email_gravatar_public') return 0;
+        if (f.type === 'wayback_leaked_file') return 1;
+        if (f.imageUrl) return 2;
+        if (f.type === 'phone_web_mention' || f.type === 'wayback_archived_page') return 4;
+        return 3;
+      };
+      return score(a) - score(b);
+    });
 
   // Reset open drawer when switching scans.
   useEffect(() => {
@@ -114,9 +140,11 @@ export function OsintMediaCards({
       const targetValue =
         finding.type === 'email_gravatar_public' && scanInputType === 'email'
           ? scanInputValue
-          : finding.type === 'domain_site_profile'
+          : finding.type === 'phone_region_intel' && scanInputType === 'phone'
             ? scanInputValue
-            : finding.value;
+            : finding.type === 'domain_site_profile'
+              ? scanInputValue
+              : finding.value;
 
       const res = await scanApi.inspectEntity({
         platform: finding.platform,

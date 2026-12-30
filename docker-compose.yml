@@ -1,102 +1,54 @@
-# =============================================================================
-# Exposure Audit Tool — Docker Compose (Phase 2: Gateway + PostgreSQL)
-# =============================================================================
-# Note on architecture decisions from Phase 1 review:
-# - flowsint has been DROPPED. Phase 5 renders a read-only graph directly from
-#   the Gateway's PostgreSQL findings table.
-# - Startup FAILS if any PIN_REQUIRED placeholder remains in .env or image refs.
-# - open-asm (Phase 3) and user-scanner worker (Phase 4) are intentionally NOT
-#   wired yet until pinned source repos and API specs are provided and approved.
-#
-# SECURITY WARNING (open-asm / Phase 3):
-#   oasm-worker mounts /var/run/docker.sock (root-equivalent host privilege).
-#   Run open-asm on a DEDICATED VM with no other workloads or secrets, and
-#   reach its API only over a private/restricted network link.
-
-name: exposure-audit
-
 services:
-  postgres:
-    image: postgres@${POSTGRES_IMAGE_DIGEST:?Set POSTGRES_IMAGE_DIGEST to a sha256 digest}
+  db:
+    image: postgres:17-alpine
     restart: unless-stopped
-    user: "999:999"
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-exposure_audit}
+      POSTGRES_USER: ${POSTGRES_USER:-exposure}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-exposure_local_pg}
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./db/migrations:/docker-entrypoint-initdb.d:ro
     networks:
       - internal
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    cap_add:
-      - CHOWN
-      - DAC_OVERRIDE
-      - FOWNER
-      - SETGID
-      - SETUID
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
-      interval: 10s
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-exposure} -d ${POSTGRES_DB:-exposure_audit}",
+        ]
+      interval: 5s
       timeout: 5s
-      retries: 5
-      start_period: 10s
+      retries: 10
+      start_period: 5s
 
-  gateway:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        NODE_IMAGE_DIGEST: ${NODE_IMAGE_DIGEST:?Set NODE_IMAGE_DIGEST to a sha256 digest}
+  web:
+    build: .
     restart: unless-stopped
     depends_on:
-      postgres:
+      db:
         condition: service_healthy
+    ports:
+      - "0.0.0.0:${WEB_PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: "3000"
-      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
-      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-}
-      INITIAL_SETUP_TOKEN: ${INITIAL_SETUP_TOKEN:-}
-      SESSION_HMAC_SECRET: ${SESSION_HMAC_SECRET:-}
-      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
-      POSTGRES_IMAGE_DIGEST: ${POSTGRES_IMAGE_DIGEST}
-      NODE_IMAGE_DIGEST: ${NODE_IMAGE_DIGEST}
-      OPEN_ASM_IMAGE_DIGEST: ${OPEN_ASM_IMAGE_DIGEST}
-      OPEN_ASM_COMMIT_SHA: ${OPEN_ASM_COMMIT_SHA}
-      USER_SCANNER_COMMIT_SHA: ${USER_SCANNER_COMMIT_SHA}
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASS: ${SMTP_PASS:-}
-      SMTP_FROM: ${SMTP_FROM:-}
-    ports:
-      - "127.0.0.1:3000:3000"
+      BIND_HOST: "0.0.0.0"
+      DATABASE_URL: postgres://${POSTGRES_USER:-exposure}:${POSTGRES_PASSWORD:-exposure_local_pg}@db:5432/${POSTGRES_DB:-exposure_audit}
+      ALLOW_LOCAL_AI_BASE_URL: ${ALLOW_LOCAL_AI_BASE_URL:-true}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      NUMVERIFY_API_KEY: ${NUMVERIFY_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - internal
       - egress
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
 
 networks:
   internal:
     internal: true
-  egress: {}
+  egress:
 
 volumes:
   pg_data:

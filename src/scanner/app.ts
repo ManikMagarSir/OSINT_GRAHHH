@@ -13,8 +13,9 @@ import { runInstantAudit } from './emailAndUsername';
 import { inspectOsintEntity, type OsintInspectRequest, type OsintInspectResult } from './osintInspect';
 import { OSINT_TOOLS_METADATA } from './osintTools';
 import { buildScanGraph, buildScanReport, renderScanMarkdown } from './scanReport';
-import { SqliteScanStore, type AiConfigRecord, type InstantFindingCandidate } from './sqliteStore';
-import type { FindingStatus } from '../gateway/types';
+import type { AiConfigRecord, InstantFindingCandidate, ScanStore } from './store';
+import type { FindingStatus } from './types';
+import { discoverWaybackArchive, type WaybackDiscoveryResult } from './waybackDiscovery';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRIAGE_STATUSES = new Set<FindingStatus>(['open', 'accepted', 'fixed']);
@@ -23,7 +24,7 @@ const MAX_MODEL_LENGTH = 160;
 const MAX_API_KEY_LENGTH = 512;
 
 export interface InstantScanAppOptions {
-  store: SqliteScanStore;
+  store: ScanStore;
   auditor?: (type: ScanInputType, value: string) => Promise<InstantFindingCandidate[]>;
   aiRunner?: (options: {
     config: Pick<AiConfigRecord, 'baseUrl' | 'model' | 'apiKey'>;
@@ -36,6 +37,11 @@ export interface InstantScanAppOptions {
     config: Pick<AiConfigRecord, 'baseUrl' | 'model' | 'apiKey'>,
   ) => Promise<{ ok: boolean; models: string[]; message: string }>;
   inspector?: (req: OsintInspectRequest) => Promise<OsintInspectResult>;
+  waybackDiscover?: (options: {
+    target: string;
+    type?: 'domain' | 'username';
+    limit?: number;
+  }) => Promise<WaybackDiscoveryResult>;
   now?: () => Date;
 }
 
@@ -59,6 +65,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     aiRunner = runAiOsintAgent,
     aiTester = testAiConnection,
     inspector = inspectOsintEntity,
+    waybackDiscover = discoverWaybackArchive,
     now = () => new Date(),
   } = options;
 
@@ -74,14 +81,14 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
   });
 
   app.get('/healthz', (_req: Request, res: Response) => {
-    res.status(200).json({ status: 'ok', storage: 'sqlite' });
+    res.status(200).json({ status: 'ok', storage: store.backend });
   });
 
-  app.get('/api/ai/config', (_req: Request, res: Response) => {
-    res.status(200).json(serializeMaskedConfig(store.getAiConfig()));
+  app.get('/api/ai/config', async (_req: Request, res: Response) => {
+    res.status(200).json(serializeMaskedConfig(await store.getAiConfig()));
   });
 
-  app.put('/api/ai/config', (req: Request, res: Response) => {
+  app.put('/api/ai/config', async (req: Request, res: Response) => {
     const rawBaseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
     const rawModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
     const clearApiKey = req.body?.clearApiKey === true;
@@ -105,7 +112,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       return;
     }
 
-    const existing = store.getAiConfig();
+    const existing = await store.getAiConfig();
     let apiKeyToSave = '';
     if (clearApiKey) {
       apiKeyToSave = '';
@@ -116,17 +123,17 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       apiKeyToSave = existing.apiKey;
     }
 
-    const saved = store.saveAiConfig(baseUrl, rawModel, apiKeyToSave, now());
+    const saved = await store.saveAiConfig(baseUrl, rawModel, apiKeyToSave, now());
     res.status(200).json(serializeMaskedConfig(saved));
   });
 
-  app.delete('/api/ai/config', (_req: Request, res: Response) => {
-    store.deleteAiConfig();
+  app.delete('/api/ai/config', async (_req: Request, res: Response) => {
+    await store.deleteAiConfig();
     res.status(200).json(serializeMaskedConfig(null));
   });
 
   app.post('/api/ai/test', async (req: Request, res: Response) => {
-    const existing = store.getAiConfig();
+    const existing = await store.getAiConfig();
     const rawBaseUrl =
       typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()
         ? req.body.baseUrl
@@ -157,7 +164,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
 
   // Autonomous AI OSINT investigation using registered server-side tools.
   app.post('/api/ai/scan', async (req: Request, res: Response) => {
-    const config = store.getAiConfig();
+    const config = await store.getAiConfig();
     if (!config || !config.baseUrl || !config.model) {
       res.status(400).json({
         error: 'Configure your OpenAI-compatible API base URL and model in the AI tab first.',
@@ -168,7 +175,10 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
     const forcedTypeRaw = req.body?.type;
     const forcedType: ScanInputType | undefined =
-      forcedTypeRaw === 'domain' || forcedTypeRaw === 'email' || forcedTypeRaw === 'username'
+      forcedTypeRaw === 'domain' ||
+      forcedTypeRaw === 'email' ||
+      forcedTypeRaw === 'username' ||
+      forcedTypeRaw === 'phone'
         ? forcedTypeRaw
         : undefined;
 
@@ -181,7 +191,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
 
     const startedAt = now();
-    const scan = store.createScan(detected.type, detected.value, startedAt, 'ai');
+    const scan = await store.createScan(detected.type, detected.value, startedAt, 'ai');
 
     try {
       const agentResult = await aiRunner({
@@ -190,14 +200,14 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
         inputValue: detected.value,
       });
       const finishedAt = now();
-      const result = store.completeScan(
+      const result = await store.completeScan(
         scan.id,
         detected.type,
         detected.value,
         agentResult.findings,
         finishedAt,
       );
-      const aiRun = store.saveScanAiRun(
+      const aiRun = await store.saveScanAiRun(
         {
           scanId: scan.id,
           model: config.model,
@@ -213,14 +223,14 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       res.status(200).json({ scan: result.scan, report, graph, ai: aiRun });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI scan failed.';
-      store.failScan(scan.id, message, now());
+      await store.failScan(scan.id, message, now());
       res.status(502).json({ error: message });
     }
   });
 
   // Live SSE streaming AI OSINT investigation.
   app.post('/api/ai/scan/stream', async (req: Request, res: Response) => {
-    const config = store.getAiConfig();
+    const config = await store.getAiConfig();
     if (!config || !config.baseUrl || !config.model) {
       res.status(400).json({
         error: 'Configure your OpenAI-compatible API base URL and model in the AI tab first.',
@@ -231,7 +241,10 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
     const forcedTypeRaw = req.body?.type;
     const forcedType: ScanInputType | undefined =
-      forcedTypeRaw === 'domain' || forcedTypeRaw === 'email' || forcedTypeRaw === 'username'
+      forcedTypeRaw === 'domain' ||
+      forcedTypeRaw === 'email' ||
+      forcedTypeRaw === 'username' ||
+      forcedTypeRaw === 'phone'
         ? forcedTypeRaw
         : undefined;
 
@@ -264,7 +277,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     };
 
     const startedAt = now();
-    const scan = store.createScan(detected.type, detected.value, startedAt, 'ai');
+    const scan = await store.createScan(detected.type, detected.value, startedAt, 'ai');
     emit('start', {
       scanId: scan.id,
       inputType: detected.type,
@@ -284,14 +297,14 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
         },
       });
       const finishedAt = now();
-      const result = store.completeScan(
+      const result = await store.completeScan(
         scan.id,
         detected.type,
         detected.value,
         agentResult.findings,
         finishedAt,
       );
-      const aiRun = store.saveScanAiRun(
+      const aiRun = await store.saveScanAiRun(
         {
           scanId: scan.id,
           model: config.model,
@@ -307,7 +320,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       emit('done', { scan: result.scan, report, graph, ai: aiRun });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI scan failed.';
-      store.failScan(scan.id, message, now());
+      await store.failScan(scan.id, message, now());
       emit('error', { error: message });
     } finally {
       if (!res.writableEnded) {
@@ -321,7 +334,10 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
     const forcedTypeRaw = req.body?.type;
     const forcedType: ScanInputType | undefined =
-      forcedTypeRaw === 'domain' || forcedTypeRaw === 'email' || forcedTypeRaw === 'username'
+      forcedTypeRaw === 'domain' ||
+      forcedTypeRaw === 'email' ||
+      forcedTypeRaw === 'username' ||
+      forcedTypeRaw === 'phone'
         ? forcedTypeRaw
         : undefined;
 
@@ -334,28 +350,51 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
 
     const startedAt = now();
-    const scan = store.createScan(detected.type, detected.value, startedAt, 'passive');
+    const scan = await store.createScan(detected.type, detected.value, startedAt, 'passive');
 
     try {
       const candidates = await auditor(detected.type, detected.value);
       const finishedAt = now();
-      const result = store.completeScan(scan.id, detected.type, detected.value, candidates, finishedAt);
+      const result = await store.completeScan(scan.id, detected.type, detected.value, candidates, finishedAt);
       const report = buildScanReport(result.scan, result.findings, finishedAt);
       const graph = buildScanGraph(result.scan, result.findings);
       res.status(200).json({ scan: result.scan, report, graph, ai: null });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Scan failed.';
-      store.failScan(scan.id, message, now());
+      await store.failScan(scan.id, message, now());
       res.status(500).json({ error: message });
     }
   });
 
-  // Targeted passive deep-dive when a user clicks a discovered profile/image/domain card.
+  // Wayback Machine historical URL, snapshot, and leaked-file discovery for domains or usernames.
+  app.post('/api/wayback/discover', async (req: Request, res: Response) => {
+    const rawInput = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
+    const rawType = req.body?.type;
+    const explicitType = rawType === 'domain' || rawType === 'username' ? rawType : undefined;
+    const limitRaw = Number.parseInt(String(req.body?.limit ?? '120'), 10);
+    const limit = Number.isInteger(limitRaw) ? Math.min(Math.max(limitRaw, 20), 150) : 120;
+
+    if (!rawInput) {
+      res.status(400).json({ error: 'Enter a domain or username to search Wayback Machine.' });
+      return;
+    }
+
+    try {
+      const result = await waybackDiscover({ target: rawInput, type: explicitType, limit });
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Wayback target.' });
+    }
+  });
+
+  // Targeted passive deep-dive when a user clicks a discovered profile/image/domain/Wayback card.
   app.post('/api/osint/inspect', async (req: Request, res: Response) => {
     const platform = typeof req.body?.platform === 'string' ? req.body.platform.trim().slice(0, 64) : null;
     const rawType = req.body?.inputType;
     const inputType: ScanInputType | null =
-      rawType === 'domain' || rawType === 'email' || rawType === 'username' ? rawType : null;
+      rawType === 'domain' || rawType === 'email' || rawType === 'username' || rawType === 'phone'
+        ? rawType
+        : null;
     const value = typeof req.body?.value === 'string' ? req.body.value.trim().slice(0, 500) : null;
     const url = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 1000) : null;
 
@@ -373,43 +412,43 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
   });
 
-  app.get('/api/scans', (req: Request, res: Response) => {
+  app.get('/api/scans', async (req: Request, res: Response) => {
     const limitRaw = Number.parseInt(String(req.query.limit ?? '50'), 10);
     const limit = Number.isInteger(limitRaw) ? Math.min(Math.max(limitRaw, 1), 200) : 50;
-    res.status(200).json({ scans: store.listScans(limit) });
+    res.status(200).json({ scans: await store.listScans(limit) });
   });
 
-  app.get('/api/scans/:id', (req: Request, res: Response) => {
+  app.get('/api/scans/:id', async (req: Request, res: Response) => {
     const id = String(req.params.id ?? '');
     if (!UUID_REGEX.test(id)) {
       res.status(400).json({ error: 'Invalid scan ID.' });
       return;
     }
-    const found = store.getScan(id);
+    const found = await store.getScan(id);
     if (!found) {
       res.status(404).json({ error: 'Scan not found.' });
       return;
     }
     const report = buildScanReport(found.scan, found.findings, now());
     const graph = buildScanGraph(found.scan, found.findings);
-    const ai = store.getScanAiRun(id);
+    const ai = await store.getScanAiRun(id);
     res.status(200).json({ scan: found.scan, report, graph, ai });
   });
 
-  app.get('/api/scans/:id/report', (req: Request, res: Response) => {
+  app.get('/api/scans/:id/report', async (req: Request, res: Response) => {
     const id = String(req.params.id ?? '');
     if (!UUID_REGEX.test(id)) {
       res.status(400).json({ error: 'Invalid scan ID.' });
       return;
     }
-    const found = store.getScan(id);
+    const found = await store.getScan(id);
     if (!found) {
       res.status(404).json({ error: 'Scan not found.' });
       return;
     }
     const report = buildScanReport(found.scan, found.findings, now());
     const graph = buildScanGraph(found.scan, found.findings);
-    const ai = store.getScanAiRun(id);
+    const ai = await store.getScanAiRun(id);
     const format = String(req.query.format ?? '').toLowerCase();
     const safeName = found.scan.inputValue.replaceAll(/[^a-z0-9._-]/gi, '_');
     if (format === 'markdown') {
@@ -426,13 +465,13 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     res.status(200).json({ ...report, graph, ai });
   });
 
-  app.delete('/api/scans/:id', (req: Request, res: Response) => {
+  app.delete('/api/scans/:id', async (req: Request, res: Response) => {
     const id = String(req.params.id ?? '');
     if (!UUID_REGEX.test(id)) {
       res.status(400).json({ error: 'Invalid scan ID.' });
       return;
     }
-    const deleted = store.deleteScan(id);
+    const deleted = await store.deleteScan(id);
     if (!deleted) {
       res.status(404).json({ error: 'Scan not found.' });
       return;
@@ -440,7 +479,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     res.status(204).end();
   });
 
-  app.patch('/api/findings/:id', (req: Request, res: Response) => {
+  app.patch('/api/findings/:id', async (req: Request, res: Response) => {
     const id = String(req.params.id ?? '');
     if (!UUID_REGEX.test(id)) {
       res.status(400).json({ error: 'Invalid finding ID.' });
@@ -467,7 +506,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       riskNote = trimmed.length > 0 ? trimmed : null;
     }
 
-    const updated = store.updateFindingTriage(id, status, riskNote, now());
+    const updated = await store.updateFindingTriage(id, status, riskNote, now());
     if (!updated) {
       res.status(404).json({ error: 'Finding not found.' });
       return;

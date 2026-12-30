@@ -12,11 +12,16 @@ import {
   collectDnsSnapshot,
   collectHttpSecuritySnapshot,
   collectTlsSnapshot,
-} from '../gateway/passiveDomainAudit';
-import type { FindingConfidence, FindingSeverity, FindingStatus } from '../gateway/types';
+} from './passiveDomainAudit';
+import type { FindingConfidence, FindingSeverity, FindingStatus } from './types';
 import { isPrivateIpLiteral } from '../shared/detect';
-import { USERNAME_PLATFORMS } from './emailAndUsername';
-import type { InstantFindingCandidate } from './sqliteStore';
+import { extractGravatarProfile, USERNAME_PLATFORMS } from './emailAndUsername';
+import {
+  ADVANCED_OSINT_TOOLS_METADATA,
+  executeAdvancedOsintTool,
+} from './osintToolsAdvanced';
+import type { FindingMetadata, InstantFindingCandidate } from './sqliteStore';
+import { discoverWaybackArchive } from './waybackDiscovery';
 
 const TOOL_TIMEOUT_MS = 6000;
 const MAX_FETCH_BYTES = 131_072;
@@ -384,13 +389,14 @@ export const OSINT_TOOLS_METADATA: readonly OsintToolMetadata[] = [
     name: 'wayback_archive_lookup',
     category: 'web',
     description:
-      'Query Internet Archive Wayback CDX API for historically archived URLs on a domain and highlight potentially sensitive paths (.env, .git, backups, admin, config, SQL, OpenAPI).',
+      'Query Internet Archive Wayback CDX API for historically archived URLs, snapshots, and potentially leaked/sensitive files (.env, .git, SQL dumps, backups, admin, config, OpenAPI) for a domain or username.',
     parameters: {
       type: 'object',
       properties: {
+        target: { type: 'string', description: 'Public domain name (example.com) or username handle (octocat).' },
         domain: { type: 'string', description: 'Public domain name, e.g. example.com' },
+        username: { type: 'string', description: 'Username handle without leading @, e.g. octocat' },
       },
-      required: ['domain'],
     },
   },
   {
@@ -406,17 +412,18 @@ export const OSINT_TOOLS_METADATA: readonly OsintToolMetadata[] = [
       required: ['url'],
     },
   },
+  ...ADVANCED_OSINT_TOOLS_METADATA,
   {
     name: 'record_finding',
     category: 'report',
     description:
-      'Save a verified passive OSINT finding into the report, SQLite database, graph, and fix list. Always record concrete findings discovered by tools.',
+      'Save a verified passive OSINT finding into the report, SQLite database, visual Overview cards, and graph. Always include imageUrl and metadata (emails, links, bio, location) when discovered so everything stays connected.',
     parameters: {
       type: 'object',
       properties: {
         type: {
           type: 'string',
-          description: 'Short snake_case finding type, e.g. dmarc_missing, subdomain_exposed, username_profile_found',
+          description: 'Short snake_case finding type, e.g. github_commit_email, pgp_uid_exposed, phone_web_mention, wayback_leaked_email, username_profile_found',
         },
         value: { type: 'string', description: 'Short factual finding value or URL' },
         severity: {
@@ -432,12 +439,17 @@ export const OSINT_TOOLS_METADATA: readonly OsintToolMetadata[] = [
           type: 'string',
           enum: ['verified', 'high', 'medium', 'low', 'unknown'],
         },
-        platform: { type: 'string', description: 'Optional platform name, e.g. github' },
+        platform: { type: 'string', description: 'Optional platform name, e.g. github, keybase, pgp, phone, wayback' },
         url: { type: 'string', description: 'Optional public http(s) evidence URL' },
+        imageUrl: { type: 'string', description: 'Optional public http(s) avatar or preview image URL' },
         evidence: { type: 'string', description: 'Short raw evidence snippet from tool output' },
-        fixStep: { type: 'string', description: 'Concrete remediation step for the owner' },
+        metadata: {
+          type: 'object',
+          description: 'Optional connected profile/asset metadata (displayName, bio, location, company, website, emails[], links[{label,url}])',
+        },
+        fixStep: { type: 'string', description: 'Short OSINT analyst context or next pivot step' },
       },
-      required: ['type', 'value', 'severity', 'status', 'fixStep'],
+      required: ['type', 'value', 'severity', 'status'],
     },
   },
 ];
@@ -750,18 +762,35 @@ export async function executeOsintTool(
           return { ok: false, summary: 'Invalid email address', data: { error: 'Invalid email.' } };
         }
         const emailHash = crypto.createHash('sha256').update(email).digest('hex');
-        const gravatarUrl = `https://www.gravatar.com/avatar/${emailHash}?d=404`;
+        const gravatarUrl = `https://www.gravatar.com/avatar/${emailHash}?d=404&s=256`;
+        const profileJsonUrl = `https://en.gravatar.com/${emailHash}.json`;
         try {
-          const res = await fetchTextLimited(gravatarUrl, {
-            method: 'HEAD',
-            timeoutMs: 4500,
-            fetchImpl: ctx.fetchImpl,
-          });
+          const [res, profileRes] = await Promise.all([
+            fetchTextLimited(gravatarUrl, {
+              method: 'HEAD',
+              timeoutMs: 4500,
+              fetchImpl: ctx.fetchImpl,
+            }),
+            fetchTextLimited(profileJsonUrl, {
+              method: 'GET',
+              timeoutMs: 4500,
+              fetchImpl: ctx.fetchImpl,
+            }).catch(() => null),
+          ]);
           const status = res.status === 200 ? 'found' : res.status === 404 ? 'not_found' : 'unknown';
+          const extracted =
+            profileRes && profileRes.status === 200 ? extractGravatarProfile(profileRes.body) : null;
           return {
             ok: true,
-            summary: `Gravatar check: ${status} (HTTP ${res.status})`,
-            data: { emailHashPrefix: emailHash.slice(0, 12), status, httpStatus: res.status, url: gravatarUrl },
+            summary: `Gravatar check: ${status} (HTTP ${res.status})${extracted?.metadata?.displayName ? ` · ${extracted.metadata.displayName}` : ''}`,
+            data: {
+              emailHashPrefix: emailHash.slice(0, 12),
+              status,
+              httpStatus: res.status,
+              avatarUrl: status === 'found' ? extracted?.imageUrl ?? gravatarUrl : null,
+              profileUrl: status === 'found' ? `https://en.gravatar.com/${emailHash}` : null,
+              profile: extracted?.metadata ?? null,
+            },
           };
         } catch {
           return {
@@ -901,6 +930,7 @@ export async function executeOsintTool(
           const profile = {
             login: String(profileRaw.login ?? handle),
             name: profileRaw.name ?? null,
+            avatarUrl: sanitizeExternalUrl(profileRaw.avatar_url),
             company: profileRaw.company ?? null,
             location: profileRaw.location ?? null,
             blog: profileRaw.blog ?? null,
@@ -969,52 +999,62 @@ export async function executeOsintTool(
       }
 
       case 'wayback_archive_lookup': {
-        const domain = validatePublicDomain(args.domain);
-        const cdxUrl =
-          `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(`*.${domain}/*`)}` +
-          '&output=json&fl=original,timestamp,statuscode,mimetype&collapse=urlkey&limit=100';
-        const SENSITIVE_PATTERN =
-          /(\.env|\.git|wp-config|config\.|backup|\.sql|\.bak|\.old|\.zip|\.tar|phpinfo|swagger|openapi|admin|debug|id_rsa|credentials|secret|token|\.ya?ml\b)/i;
-        try {
-          const res = await fetchTextLimited(cdxUrl, {
-            accept: 'application/json',
-            timeoutMs: 9000,
-            maxBytes: 524_288,
-            fetchImpl: ctx.fetchImpl,
-          });
-          if (res.status !== 200) {
-            return {
-              ok: false,
-              summary: `Wayback CDX returned HTTP ${res.status} (unknown)`,
-              data: { domain, status: 'unknown', httpStatus: res.status, archivedUrls: [], sensitiveHits: [] },
-            };
-          }
-          const rows = JSON.parse(res.body) as string[][];
-          const entries = rows.slice(1).map((r) => ({
-            url: String(r[0] ?? ''),
-            timestamp: String(r[1] ?? ''),
-            statusCode: String(r[2] ?? ''),
-            mimeType: String(r[3] ?? ''),
-          }));
-          const sensitiveHits = entries.filter((e) => SENSITIVE_PATTERN.test(e.url)).slice(0, 30);
-          return {
-            ok: true,
-            summary: `${domain}: ${entries.length} archived URL(s), ${sensitiveHits.length} potentially sensitive path(s)`,
-            data: {
-              domain,
-              totalReturned: entries.length,
-              sensitiveCount: sensitiveHits.length,
-              sensitiveHits,
-              sampleUrls: entries.slice(0, 30),
-            },
-          };
-        } catch (err) {
+        const domainArg = typeof args.domain === 'string' && args.domain.trim() ? args.domain.trim() : '';
+        const usernameArg =
+          typeof args.username === 'string' && args.username.trim() ? args.username.trim() : '';
+        const targetArg = typeof args.target === 'string' && args.target.trim() ? args.target.trim() : '';
+        const rawTarget = domainArg || usernameArg || targetArg;
+        if (!rawTarget) {
           return {
             ok: false,
-            summary: `Wayback lookup unavailable (${err instanceof Error ? err.message : 'timeout'})`,
-            data: { domain, status: 'unknown', archivedUrls: [], sensitiveHits: [] },
+            summary: 'Provide a public domain or username for Wayback discovery.',
+            data: { error: 'domain, username, or target is required.' },
           };
         }
+
+        const forcedType = domainArg ? 'domain' : usernameArg ? 'username' : undefined;
+        const result = await discoverWaybackArchive({
+          target: rawTarget,
+          type: forcedType,
+          limit: 120,
+          fetchImpl: ctx.fetchImpl,
+        });
+
+        if (result.status === 'unknown') {
+          return {
+            ok: false,
+            summary: result.error ?? `Wayback lookup unavailable for ${result.target} (unknown)`,
+            data: {
+              target: result.target,
+              targetType: result.targetType,
+              domain: result.targetType === 'domain' ? result.target : null,
+              status: 'unknown',
+              archivedUrls: [],
+              sensitiveHits: [],
+              leakedFiles: [],
+              archivedSnapshots: [],
+            },
+          };
+        }
+
+        return {
+          ok: true,
+          summary: `${result.target} (${result.targetType}): ${result.totalReturned} archived URL(s), ${result.leakedCount} leaked/sensitive file(s)`,
+          data: {
+            target: result.target,
+            targetType: result.targetType,
+            domain: result.targetType === 'domain' ? result.target : null,
+            totalReturned: result.totalReturned,
+            sensitiveCount: result.leakedCount,
+            leakedCount: result.leakedCount,
+            snapshotCount: result.snapshotCount,
+            sensitiveHits: result.leakedFiles.slice(0, 30),
+            leakedFiles: result.leakedFiles.slice(0, 30),
+            archivedSnapshots: result.archivedSnapshots.slice(0, 30),
+            sampleUrls: result.entries.slice(0, 30),
+            checkedPrefixes: result.checkedPrefixes,
+          },
+        };
       }
 
       case 'fetch_public_page': {
@@ -1084,6 +1124,7 @@ export async function executeOsintTool(
             ? args.platform.trim().slice(0, 64)
             : null;
         const url = sanitizeExternalUrl(args.url);
+        const imageUrl = sanitizeExternalUrl(args.imageUrl);
         const evidence =
           typeof args.evidence === 'string' && args.evidence.trim()
             ? args.evidence.trim().slice(0, 1000)
@@ -1092,6 +1133,41 @@ export async function executeOsintTool(
           typeof args.fixStep === 'string' && args.fixStep.trim()
             ? args.fixStep.trim().slice(0, 1000)
             : null;
+
+        let metadata: FindingMetadata | null = null;
+        if (args.metadata && typeof args.metadata === 'object' && !Array.isArray(args.metadata)) {
+          const m = args.metadata as Record<string, unknown>;
+          const links = Array.isArray(m.links)
+            ? m.links
+                .map((item) => {
+                  if (!item || typeof item !== 'object') return null;
+                  const obj = item as { label?: unknown; url?: unknown };
+                  const safeLink = sanitizeExternalUrl(obj.url);
+                  if (!safeLink) return null;
+                  return {
+                    label: typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 60) : 'Link',
+                    url: safeLink,
+                  };
+                })
+                .filter((v): v is { label: string; url: string } => v !== null)
+                .slice(0, 12)
+            : undefined;
+          const emails = Array.isArray(m.emails)
+            ? m.emails
+                .filter((em): em is string => typeof em === 'string' && em.includes('@'))
+                .map((em) => em.trim().toLowerCase().slice(0, 160))
+                .slice(0, 15)
+            : undefined;
+          metadata = {
+            displayName: typeof m.displayName === 'string' ? m.displayName.trim().slice(0, 120) : undefined,
+            bio: typeof m.bio === 'string' ? m.bio.trim().slice(0, 320) : undefined,
+            location: typeof m.location === 'string' ? m.location.trim().slice(0, 120) : undefined,
+            company: typeof m.company === 'string' ? m.company.trim().slice(0, 120) : undefined,
+            website: sanitizeExternalUrl(m.website),
+            links,
+            emails,
+          };
+        }
 
         ctx.recordFinding({
           type,
@@ -1102,6 +1178,8 @@ export async function executeOsintTool(
           status,
           platform,
           url,
+          imageUrl,
+          metadata,
           evidence,
           fixStep,
         });
@@ -1109,16 +1187,24 @@ export async function executeOsintTool(
         return {
           ok: true,
           summary: `Recorded [${severity}] ${type}: ${value.slice(0, 80)}`,
-          data: { recorded: true, type, value, severity, status },
+          data: { recorded: true, type, value, severity, status, hasImage: Boolean(imageUrl) },
         };
       }
 
-      default:
+      default: {
+        const adv = await executeAdvancedOsintTool(toolName, args, ctx, {
+          fetchTextLimited,
+          validatePublicDomain,
+          sanitizeExternalUrl,
+          isBlockedIpAddress,
+        });
+        if (adv) return adv;
         return {
           ok: false,
           summary: `Unknown tool: ${toolName}`,
           data: { error: `Tool "${toolName}" is not registered.` },
         };
+      }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Tool execution error.';

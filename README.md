@@ -1,110 +1,87 @@
-# Exposure Audit Tool (Phase 2 — Gateway)
+# Exposure Audit
 
-Self-hosted exposure audit tool for verified owners of domains, email addresses, and platform-scoped usernames.
+A plug-and-play, single-user passive **OSINT** workbench for **domains**, **email addresses**, **usernames**, and **phone numbers** — backed by **SQLite** (`node:sqlite`) locally or **PostgreSQL** in a separate Docker `db` container, plus an optional **autonomous AI investigator** powered by any OpenAI-compatible API.
 
-## Architecture (Updated after Phase 1 Review)
+Zero login walls, zero verification gates, zero manual database setup: enter a target and scan.
 
-```
-Browser -> Gateway API + UI (auth, scope check, 30-day verification, audit log)
-              |-> PostgreSQL (users, sessions, targets, verification_challenges,
-              |               jobs, findings, audit_log)
-              |-> Phase 3 (pending pinned spec): open-asm API on dedicated VM
-              |-> Phase 4 (pending pinned spec): user-scanner worker (no curl_cffi, no proxies)
-              |-> Phase 5 (pending): read-only graph rendered directly from PostgreSQL findings
-              |-> Phase 6 (pending): ranked exposures & Markdown report export
-```
+## Features
 
-Key architectural decisions:
-- **Single UI:** The only UI is the Gateway's own (`src/`), covering login/initial setup, target verification, findings/report, and audit log. No separate preview demo exists.
-- **`flowsint` removed:** Replaced by a read-only graph rendered directly from the Gateway's PostgreSQL `findings` table (Phase 5).
-- **Mandatory dependency pins:** `.env.example` uses `PIN_REQUIRED_*` placeholders while coding, but both `scripts/check-pins.ts` and `src/gateway/server.ts` **fail startup immediately** if any `PIN_REQUIRED` placeholder remains or if any digest/SHA format is invalid.
-- **`user-scanner` policy (Phase 4):** No `curl_cffi` TLS impersonation and no proxy rotation. Modules requiring them will be disabled and reported explicitly. Blocked/timeout results are recorded as `"unknown"`, never `"not found"`.
-- **No guessed adapters or mocks:** Phase 3 (`open-asm`) and Phase 4 (`user-scanner`) adapters will not be written until you provide each tool's source and API spec at a pinned commit. Verified targets hitting `POST /targets/:id/scans` currently return `501 ADAPTER_NOT_CONFIGURED` after passing auth, ownership, and 30-day verification checks.
-
-## Security Warning: `open-asm` Docker Socket (Phase 3)
-
-`oasm-worker` mounts `/var/run/docker.sock` to spawn ephemeral scanner connector containers. That socket grants **root-equivalent privileges** on the Docker host.
-Deploy `open-asm` on a **dedicated VM with no other workloads or secrets**, and reach its API only over a restricted private network link.
-
-## Repository Layout
-
-- `docker-compose.yml` — PostgreSQL + hardened non-root Gateway (`internal` network isolation)
-- `Dockerfile` — multi-stage non-root Node container (`USER node`), runs `scripts/check-pins.ts` before starting
-- `.env.example` — environment configuration with `PIN_REQUIRED_*` placeholders and zero hardcoded secrets
-- `db/migrations/001_init.sql` — exact PostgreSQL tables (`users`, `targets`, `jobs`, `findings`, `audit_log`) plus `sessions` and `verification_challenges`, with `CHECK` constraints blocking prohibited PII types
-- `db/migrations/002_indexes.sql` — uniqueness and query indexes
-- `db/migrations/003_triage_history_rate_limits.sql` — adds finding triage notes/timestamps, job diff summaries (`jobs.summary_json`), `'gateway_passive'` tool support, and DB-backed `rate_limits`
-- `scripts/check-pins.ts` — fails exit 1 if any `PIN_REQUIRED` placeholder remains in `.env` or `docker-compose.yml`
-- `scripts/migrate.ts` — transactional SQL migration runner
-- `scripts/backup.sh` & `scripts/restore.sh` — timestamped PostgreSQL `pg_dump` backups with SHA-256 checksums, retention pruning, and guarded restore (`--confirm-restore`)
-- `src/gateway/` — Gateway API (`app.ts`), production server (`server.ts`), config/pin validation (`config.ts`), `scrypt`/HMAC crypto (`crypto.ts`), target/scope/PII validation (`validation.ts`), 30-day verification logic (`verification.ts`), passive domain checks (`passiveDomainAudit.ts`), graph (`graph.ts`), ranked report (`report.ts`), PostgreSQL & test stores (`store.ts`), local dev file store (`fileStore.ts`), unit tests (`gateway.test.ts`), PostgreSQL integration tests (`postgres.integration.test.ts`)
-- `src/` — Gateway React UI (session bearer tokens held strictly in memory when multi-user auth is enabled, never `localStorage`)
+- **Auto-detecting input & Bulk scan** — Accepts domains/URLs, email addresses, `@usernames`, and E.164/local phone numbers (`+14155552671`), with manual type override and newline-separated batch scanning.
+- **Wayback Machine Historical URL & Leak Discovery** — Built directly into both passive **Domain** & **Username** scans and a dedicated **Wayback** explorer tab. Queries Internet Archive CDX for archived web pages, direct snapshot links, and potentially leaked files (`.env`, `.git`, `.sql` dumps, backups, `wp-config`, `swagger`/`openapi`, keys/tokens), with one-click snapshot content extraction (`Inspect snapshot`).
+- **Visual profiles & click-to-inspect drill-downs** — Pulls public avatars, page metadata, Gravatar JSON profiles, GitHub repos/commit emails, dev.to/Keybase/HackerNews details, Wayback snapshots, and E.164 phone context on the first scan. Click any card in **Overview** to pull deeper OSINT and pivot directly to discovered emails, domains, phones, or handles.
+- **Deep passive checks (`Scan`)**:
+  - **Domains:** DNS (`A`, `AAAA`, `NS`, `MX`, `TXT`, `CAA`), SPF/DMARC, common DKIM selectors, BIMI logo/record, DNSSEC & wildcard DNS, TLS certificate validity & protocol, HTTP security headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`), cookie flag audit (values never stored), `/.well-known/security.txt`, homepage metadata/favicon extraction, and Wayback Machine historical URL/leak discovery.
+  - **Emails:** Role-address detection, Gravatar public avatar & profile lookup, domain MX/SPF/DMARC/DKIM/BIMI posture, and public keyserver/service links.
+  - **Usernames:** Multi-platform profile discovery across 12 public platforms (`github`, `gitlab`, `npm`, `pypi`, `hackernews`, `devto`, `keybase`, `dockerhub`, `gravatar`, `codepen`, `replit`, `reddit`) plus Wayback Machine historical URL discovery across public developer/social prefixes.
+  - **Phones:** E.164 country/region/timezone parsing, WhatsApp/Telegram pivots, exact-digit filtered open-web public mentions, and optional `NUMVERIFY_API_KEY` carrier lookup (private caller-ID databases such as Truecaller are never guessed and always report `unknown` without credentials).
+- **Autonomous AI Investigator (`AI Scan`)** — Connect any OpenAI-compatible provider (OpenAI, OpenRouter, Groq, DeepSeek, or local Ollama/LM Studio) to run multi-step investigations with **24 passive OSINT tools** and live SSE progress streaming (`tool_start`, `tool_done`, `finding`, `done`):
+  - Core network & identity: `dns_lookup`, `email_auth_audit`, `tls_inspect`, `http_security_audit`, `subdomain_crt_lookup`, `rdap_lookup`, `shodan_internetdb_lookup`, `check_username_platforms`, `gravatar_check`, `github_osint_lookup`, `wayback_archive_lookup` (domains + usernames), `fetch_public_page`
+  - Advanced discovery & cross-domain correlation: `web_scraper_extract`, `site_crawl_discovery`, `web_search_osint`, `wayback_page_snapshot`, `phone_osint_lookup`, `github_deep_search`, `pgp_keyserver_lookup`, `npm_pypi_osint`, `hackernews_osint_lookup`, `keybase_and_fediverse_lookup`, `reverse_infra_correlation`, `record_finding`
+- **Connected Exposure Graph, Triage & Reports** — Visualize findings and chained secondary emails/links in an interactive SVG graph, track remediation status (`open`, `accepted`, `fixed`) with risk notes across rescans, and export JSON or Markdown reports (including full AI tool traces).
 
 ## Quick Start
 
-### Option A — Instant local run (no Docker needed, single-owner loopback mode)
+### Option A: Plug-and-Play Docker (Separate `web` + `db` Containers, Exposed on LAN)
+
+```bash
+docker compose up -d --build
+```
+
+That starts two separate containers automatically:
+- **`db`** (`postgres:17-alpine`) on an isolated internal Docker network (`internal: true`) with persistent `pg_data` storage — **never exposed on the LAN**.
+- **`web`** (Node.js frontend + OSINT API) bound to `0.0.0.0:3000` (configurable via `WEB_PORT`), auto-initializing PostgreSQL tables on startup.
+
+Open `http://<your-lan-ip>:3000` from any device on your local network (or `http://localhost:3000` on the host).
+
+### Option B: Local Development (SQLite)
+
+Requires **Node.js >= 22.5** (for built-in `node:sqlite`).
+
 ```bash
 npm install
 npm run dev
 ```
-Open `http://localhost:3000` — it opens straight into the dashboard with no login wall (`SINGLE_USER_MODE=true` default in local dev) and binds strictly to `127.0.0.1` so other hosts on your network cannot reach it. State is stored durably in `.data/gateway-dev.json` (`0600`). Domain/email/username ownership verification (`403` on unverified/expired targets) and private-IP SSRF blocking stay strictly enforced. Set `SINGLE_USER_MODE=false` to enable multi-user login and `INITIAL_SETUP_TOKEN`.
 
-### Option B — One-command self-hosted Docker Compose (PostgreSQL + strict pins)
-```bash
-./scripts/setup.sh
-```
-This script generates strong secrets in `.env` (preserving existing values), resolves immutable `sha256` image digests for PostgreSQL and Node, runs `scripts/check-pins.ts` (startup still fails if any `PIN_REQUIRED_*` remains), builds the non-root Gateway image, starts PostgreSQL, and runs SQL migrations. Pass `--resolve-upstream` if you also want it to query `open-asm` and `user-scanner` HEAD commit SHAs from GitHub.
+Open `http://127.0.0.1:3000` locally or `http://<your-lan-ip>:3000` on your LAN. The server binds to `0.0.0.0` by default and creates `.data/exposure-audit.sqlite` automatically.
 
-### Backups & Restore (PostgreSQL)
-```bash
-./scripts/backup.sh                                  # creates timestamped .dump + .sha256 in backups/
-./scripts/restore.sh backups/<file>.dump --confirm-restore
-```
-Configure retention with `BACKUP_RETENTION_DAYS` (default `14`).
+## Configuration (100% Optional)
 
-## Gateway API
+No `.env` file is needed for Docker Compose, local SQLite development, LAN exposure, or connecting to local Ollama / LM Studio instances (`http://127.0.0.1:11434/v1` locally or `http://host.docker.internal:11434/v1` from inside Docker).
 
-| Route | Auth / Scope | Notes |
+All variables in `.env.example` are optional overrides:
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `GET /healthz` | Public | Minimal `{ "status": "ok" }` |
-| `GET /auth/status` | Public | Reports `needsInitialSetup` and active `storageMode` (`postgres` or `local-dev`) |
-| `POST /auth/setup` | Public (one-time) | Creates first admin account; returns `409` once locked |
-| `POST /auth/login` | Public | Rate-limited; issues CSPRNG bearer token (SHA-256 hash stored) |
-| `POST /auth/logout` | Bearer | Revokes session hash |
-| `GET /auth/me` | Bearer | Current user profile |
-| `POST /auth/users` | Admin | Creates additional `owner` or `admin` account |
-| `GET /targets` | Bearer | Owner's targets only |
-| `POST /targets` | Bearer | Validates/normalizes; starts unverified |
-| `GET /targets/:id` | Owner | Returns `403` for another user |
-| `POST /targets/:id/verify/challenge` | Owner | Issues DNS TXT token, email OTP (real SMTP via `nodemailer`; `503` if unset), or bio token (`501` until Phase 4) |
-| `POST /targets/:id/verify` | Owner | Checks proof (or issues challenge if `{ action: "challenge" }`); sets 30-day expiry |
-| `DELETE /targets/:id` | Owner | Cascades jobs, findings, and challenges; preserves audit log entry |
-| `POST /targets/:id/scans` | Owner + Verified | Returns `403` on unverified/expired/cross-user targets. Runs built-in passive DNS, DKIM/BIMI, DNSSEC, wildcard, TLS, HTTP headers/CSP, cookie-flag (values never stored), and `security.txt` checks for verified domains, recording scan diffs (`new`/`persisted`/`resolved`). Vulnerability & email/username external adapters return `501` until Phase 3/4 pinned specs are provided |
-| `GET /targets/:id/scans` | Owner | Lists scan job history and diff counts for the target |
-| `GET /scans/:id` | Owner | Returns `403` for another user |
-| `GET /targets/:id/findings` | Owner + Verified | Normalized findings with `riskNote` and `updatedAt` for verified owner |
-| `PATCH /targets/:id/findings/:findingId` | Owner + Verified | Updates finding triage status (`open`, `accepted`, `fixed`) and optional `riskNote` (max 1000 chars) |
-| `GET /targets/:id/graph` | Owner + Verified | Read-only exposure graph nodes & edges derived from findings (`target`, `dns`, `mail`, `tls`, `http`, `policy`) |
-| `GET /targets/:id/report` | Owner + Verified | Ranked JSON report with fix steps and risk notes (`?format=markdown` downloads Markdown) |
-| `GET /audit-log` | Bearer | Own events (`admin` sees all) |
+| `PORT` / `WEB_PORT` | `3000` | Server port / LAN host port in Docker Compose |
+| `BIND_HOST` | `0.0.0.0` | Network interface to bind (`127.0.0.1` restricts to local loopback) |
+| `DATABASE_URL` | unset (SQLite) | PostgreSQL URI; auto-enables PostgreSQL store & schema init (auto-set in Compose) |
+| `SQLITE_PATH` | `.data/exposure-audit.sqlite` | SQLite file path when `DATABASE_URL` is unset |
+| `ALLOW_LOCAL_AI_BASE_URL` | `true` | Allows local/Docker-host/LAN HTTP AI endpoints (`false` forces HTTPS-only) |
+| `AI_BASE_URL` / `AI_MODEL` / `AI_API_KEY` | empty | Optional first-boot AI Investigator pre-seed (otherwise configure in the UI) |
+| `NUMVERIFY_API_KEY` | empty | Optional Numverify API key for phone carrier & line-type enrichment |
 
-## Verification & Testing Status
+## API Endpoints
 
-- **Ran in this environment (no Docker / no PostgreSQL):**
-  - `npx --yes tsx --test src/gateway/gateway.test.ts` (uses in-memory test store and temp file store — **not** counted as a PostgreSQL integration test)
-  - `bash -n scripts/backup.sh && bash -n scripts/restore.sh`
-  - `npx tsx scripts/check-pins.ts` (confirmed exit code 1 while `PIN_REQUIRED_*` placeholders remain)
-  - `npm run lint` (`tsc --noEmit`) and `npm run build` (`vite build`)
-- **You must run (Docker / PostgreSQL required):**
-  1. `docker compose config` and `docker compose up -d --build` (after replacing `PIN_REQUIRED_*` placeholders)
-  2. `npx tsx scripts/migrate.ts` against real PostgreSQL (applies `001`–`003`), then run `npm run test:pg` with `DATABASE_URL` pointing at an empty test database
-  3. Test `./scripts/backup.sh` and `./scripts/restore.sh <file>.dump --confirm-restore` against real PostgreSQL
-  4. Real DNS TXT verification against a test domain you control and real SMTP delivery for email OTP
+- `GET /healthz` — Health check (`{ "status": "ok", "storage": "sqlite" | "postgres" }`)
+- `POST /api/scan` — Run instant passive scan (`{ input, type? }`)
+- `POST /api/wayback/discover` — Wayback Machine historical URL, snapshot & leaked-file discovery (`{ input, type?, limit? }`)
+- `GET /api/scans` / `GET /api/scans/:id` / `DELETE /api/scans/:id` — List, view, or delete saved scans & diffs
+- `PATCH /api/findings/:id` — Update finding triage status and risk notes
+- `GET /api/scans/:id/report?format=json|markdown` — Ranked report export with AI tool traces
+- `POST /api/osint/inspect` — Click-to-inspect drill-down for profiles, Wayback snapshots, domains, emails, and phones
+- `GET /api/ai/config` / `PUT /api/ai/config` / `POST /api/ai/test` / `GET /api/ai/tools` — AI provider config (keys masked in responses) and tool catalog
+- `POST /api/ai/scan` / `POST /api/ai/scan/stream` — Autonomous AI investigation (JSON or SSE stream)
 
-## Removal
+## Guardrails & Honesty Policy
+
+- **Passive OSINT only:** Never performs active exploitation, credential brute-forcing, or fabricated breach/caller-ID guessing. Blocked, rate-limited, or unconfigured lookups explicitly report `unknown`.
+- **SSRF protection:** All outbound HTTP(S), scraper, AI provider, and redirect targets reject loopback, private RFC1918, link-local, and cloud metadata IPs.
+- **Key & UI safety:** AI API keys are stored only in local SQLite (`0600` directory/file permissions) and masked before leaving the server. External images use `referrerPolicy="no-referrer"`, and `javascript:` / `data:` URLs are stripped.
+
+## Development & Verification
 
 ```bash
-docker compose down -v
-rm -f .env
+npm test      # Run scanner, OSINT tool, AI agent, and SQLite unit tests
+npm run lint  # TypeScript type-check (tsc --noEmit)
+npm run build # Production Vite client bundle
 ```
-(Remove any DNS TXT `_exposure-audit.<domain>` records you added during verification.)

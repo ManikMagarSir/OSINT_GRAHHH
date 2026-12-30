@@ -1,8 +1,89 @@
-import type { FindingSeverity } from '../gateway/types';
-import { getFixStep } from '../gateway/report';
+import type { FindingSeverity, FindingStatus } from './types';
 import type { ScanAiRunRecord, ScanRecord, StoredFinding } from './sqliteStore';
 
-const EXTRA_FIX_STEPS: Record<string, string> = {
+const FIX_STEPS: Record<string, string> = {
+  tls_expired:
+    'Renew and deploy a valid TLS certificate immediately, and verify automated renewal (for example, ACME/Certbot) runs before expiry.',
+  tls_expiring_soon:
+    'Renew the TLS certificate before it expires and verify automated certificate rotation and monitoring are active.',
+  tls_cert_untrusted:
+    'Replace the untrusted or mismatched certificate with one issued by a public CA covering the exact hostname, and include the full certificate chain.',
+  tls_legacy_protocol:
+    'Disable TLS 1.0/1.1 (and SSLv3) on the server or load balancer and allow only TLS 1.2 and TLS 1.3.',
+  dmarc_missing:
+    'Add a TXT record at _dmarc.<domain> starting with "v=DMARC1; p=none; rua=mailto:dmarc@<domain>", review aggregate reports, then move to p=quarantine or p=reject.',
+  dmarc_monitor_only:
+    'After confirming legitimate mail sources pass SPF/DKIM, upgrade the _dmarc TXT policy from p=none to p=quarantine and then p=reject.',
+  dmarc_invalid:
+    'Fix the _dmarc TXT record syntax to include a valid policy tag (p=none, p=quarantine, or p=reject).',
+  spf_missing:
+    'Publish a single TXT SPF record (for example, "v=spf1 -all" if the domain sends no email, or explicitly authorize your mail providers).',
+  spf_multiple:
+    'Consolidate multiple v=spf1 TXT records into a single record; RFC 7208 treats multiple SPF records as a permanent error.',
+  spf_permissive:
+    'Replace "+all" in your SPF TXT record with "~all" (softfail) or "-all" (hardfail) so arbitrary hosts cannot spoof mail for your domain.',
+  spf_neutral:
+    'Tighten the SPF TXT record from "?all" to "~all" or "-all" once all legitimate sending servers are listed.',
+  dkim_not_found:
+    'Enable DKIM signing at your email provider and publish the selector TXT record under <selector>._domainkey.<domain>.',
+  dkim_revoked:
+    'This DKIM selector has an empty public key (revoked). Remove the stale selector or publish an active key.',
+  dkim_selector: 'No action needed — active DKIM selector record found.',
+  bimi_missing:
+    'Optional: once DMARC is at p=quarantine or p=reject, publish default._bimi.<domain> if you want supported mail clients to show your brand logo.',
+  bimi_record: 'No action needed — BIMI TXT record is published.',
+  dnssec_missing:
+    'Enable DNSSEC at your DNS host and publish the matching DS record at your domain registrar.',
+  dnssec_unknown:
+    'Check DNSSEC status with your DNS host or registrar; the passive DS/DNSKEY query timed out or was blocked.',
+  dnssec_enabled: 'No action needed — DS and DNSKEY records are present.',
+  dns_wildcard_detected:
+    'Confirm wildcard DNS (*.domain) is intentional; otherwise remove it to prevent unintended subdomain takeover or routing confusion.',
+  dns_no_wildcard: 'No action needed — random nonexistent subdomain did not resolve.',
+  caa_missing:
+    'Add a DNS CAA record (for example, 0 issue "letsencrypt.org") to restrict which Certificate Authorities may issue certificates for this domain.',
+  http_hsts_missing:
+    'Return "Strict-Transport-Security: max-age=31536000; includeSubDomains" on HTTPS responses.',
+  http_hsts_short:
+    'Increase HSTS max-age to at least 15552000 (180 days), ideally 31536000 (1 year).',
+  http_hsts_present: 'No action needed — HSTS is enabled with a strong max-age.',
+  http_csp_missing:
+    'Add a Content-Security-Policy header restricting script-src, object-src, base-uri, and frame-ancestors.',
+  http_csp_weak:
+    'Remove unsafe-inline and unsafe-eval from Content-Security-Policy using nonces or SHA-256 script hashes.',
+  http_csp_present: 'No action needed — Content-Security-Policy is present without unsafe-inline/unsafe-eval.',
+  http_xcto_missing:
+    'Add "X-Content-Type-Options: nosniff" to all HTTP responses.',
+  http_frame_protection_missing:
+    'Add CSP "frame-ancestors \'none\'" (or \'self\') or "X-Frame-Options: DENY" to prevent clickjacking.',
+  http_referrer_policy_missing:
+    'Add "Referrer-Policy: strict-origin-when-cross-origin" or "no-referrer".',
+  http_referrer_policy_weak:
+    'Replace unsafe-url Referrer-Policy with "strict-origin-when-cross-origin" or "no-referrer".',
+  http_permissions_policy_missing:
+    'Add a Permissions-Policy header disabling unused browser APIs (for example, camera=(), microphone=(), geolocation=()).',
+  http_cookie_insecure:
+    'Set Secure, HttpOnly (for session cookies), and SameSite=Lax or Strict on all authentication/session cookies.',
+  security_txt_missing:
+    'Publish https://<domain>/.well-known/security.txt (RFC 9116) with Contact: and Expires: fields so researchers can report issues safely.',
+  security_txt_incomplete:
+    'Update /.well-known/security.txt to include both a valid Contact: URI and a future RFC 3339 Expires: date.',
+  security_txt_expired:
+    'Renew the Expires: date in /.well-known/security.txt so it remains in the future.',
+  security_txt_present: 'No action needed — security.txt is published and unexpired.',
+  http_unreachable:
+    'Verify whether HTTPS should respond on port 443 and re-run the check if a firewall or timeout interrupted the request.',
+  tls_unreachable:
+    'Verify whether port 443 should be reachable on this host and re-run the check if a firewall or outage blocked the handshake.',
+  dns_a: 'Confirm this IPv4 address belongs to your infrastructure and has no unintended exposed services.',
+  dns_aaaa: 'Confirm this IPv6 address belongs to your infrastructure and shares the same firewall policy as IPv4.',
+  dns_ns: 'Verify all listed nameservers are authorized and protected with registrar lock and MFA.',
+  dns_mx: 'Verify mail exchangers are authorized and protected with SPF, DKIM, and DMARC.',
+  spf_policy: 'No action needed — SPF record is present without a permissive +all mechanism.',
+  dmarc_policy: 'No action needed — DMARC enforcement policy is active.',
+  caa_record: 'No action needed — CAA certificate issuance restriction is configured.',
+  tls_protocol: 'No action needed — modern TLS protocol negotiated.',
+  tls_certificate: 'No action needed — certificate is valid for more than 30 days.',
   email_role_address:
     'Avoid registering sensitive personal accounts under shared role addresses (admin@, info@, support@); use a dedicated alias or MFA-protected individual inbox.',
   email_gravatar_public:
@@ -17,7 +98,31 @@ const EXTRA_FIX_STEPS: Record<string, string> = {
     'Platform blocked or timed out the automated request. Open the profile URL manually in a browser to verify.',
   username_no_matches: 'No action needed for the checked platforms.',
   domain_site_profile: 'Public homepage metadata and preview image retrieved passively via HTTP(S).',
+  phone_region_intel: 'E.164 country/region, timezone hint, and messaging pivot links.',
+  phone_web_mention: 'Publicly indexed web page mentioning this phone number.',
+  phone_search_unknown: 'Public web search was rate-limited or blocked — retry or pivot manually.',
+  phone_caller_id_unverified: 'Private caller-ID (Truecaller/HLR) requires API credentials and is never guessed.',
+  wayback_leaked_file:
+    'Inspect the Wayback Machine snapshot for exposed credentials, config keys, or internal data; rotate affected secrets and clean up stale files.',
+  wayback_archived_page:
+    'Inspect the archived snapshot to review historical endpoints, exposed contact details, or forgotten pages.',
+  wayback_check_unknown:
+    'Wayback Machine CDX was rate-limited or timed out — retry historical discovery later or open web.archive.org directly.',
 };
+
+function getFixStep(findingType: string, status: FindingStatus | string): string {
+  const normalized = findingType.trim().toLowerCase();
+  if (normalized in FIX_STEPS) {
+    return FIX_STEPS[normalized];
+  }
+  if (status === 'unconfirmed') {
+    return 'Review manually whether this match belongs to you; no profile details were collected automatically.';
+  }
+  if (status === 'unknown') {
+    return 'Check this source manually or re-run later; the lookup was blocked or timed out.';
+  }
+  return 'Review whether this exposure is intentional and restrict or remove unnecessary public details.';
+}
 
 const SEVERITY_ORDER: Record<FindingSeverity, number> = {
   critical: 0,
@@ -94,7 +199,7 @@ export function buildScanReport(scan: ScanRecord, findings: StoredFinding[], now
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const ranked: RankedScanFinding[] = sorted.map((f, idx) => {
     counts[f.severity] += 1;
-    const fixStep = f.fixStep?.trim() || EXTRA_FIX_STEPS[f.type] || getFixStep(f.type, f.status);
+    const fixStep = f.fixStep?.trim() || getFixStep(f.type, f.status);
     return { ...f, rank: idx + 1, fixStep };
   });
 
@@ -109,11 +214,18 @@ export function buildScanReport(scan: ScanRecord, findings: StoredFinding[], now
 
 function classifyScanFinding(type: string): ScanGraphNodeKind {
   const lower = type.toLowerCase();
-  if (lower.startsWith('username_') || lower.startsWith('email_gravatar') || lower === 'domain_site_profile') {
+  if (
+    lower.startsWith('username_') ||
+    lower.startsWith('email_gravatar') ||
+    lower === 'domain_site_profile' ||
+    lower.startsWith('phone_') ||
+    lower.includes('github') ||
+    lower.includes('pgp')
+  ) {
     return 'profile';
   }
   if (lower.startsWith('tls_')) return 'tls';
-  if (lower.startsWith('http_')) return 'http';
+  if (lower.startsWith('http_') || lower.startsWith('wayback_')) return 'http';
   if (
     lower.startsWith('dns_mx') ||
     lower.startsWith('spf_') ||
@@ -132,8 +244,8 @@ function classifyScanFinding(type: string): ScanGraphNodeKind {
 }
 
 export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): ScanGraph {
-  const centerX = 420;
-  const centerY = 230;
+  const centerX = 480;
+  const centerY = 280;
   const rootId = `scan:${scan.id}`;
 
   const nodes: ScanGraphNode[] = [
@@ -155,8 +267,8 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
   const count = findings.length;
   findings.forEach((f, idx) => {
     const angle = (2 * Math.PI * idx) / Math.max(count, 1) - Math.PI / 2;
-    const radiusX = count > 12 ? 310 : count > 6 ? 275 : 230;
-    const radiusY = count > 12 ? 178 : count > 6 ? 158 : 138;
+    const radiusX = count > 12 ? 235 : count > 6 ? 210 : 185;
+    const radiusY = count > 12 ? 132 : count > 6 ? 118 : 105;
     const nodeId = `finding:${f.id}`;
     const label =
       f.platform && (f.type === 'username_profile_found' || f.type === 'username_check_unknown')
@@ -187,6 +299,58 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
       from: rootId,
       to: nodeId,
       label,
+    });
+
+    // Connect secondary cross-domain links and leaked/public emails from metadata so multi-hop links appear in Graph.
+    const extraEntities: Array<{ id: string; label: string; sublabel: string; kind: ScanGraphNodeKind; url: string | null }> = [];
+    for (const em of (f.metadata?.emails ?? []).slice(0, 3)) {
+      extraEntities.push({
+        id: `entity:email:${em.toLowerCase()}`,
+        label: 'email',
+        sublabel: em.toLowerCase(),
+        kind: 'mail',
+        url: null,
+      });
+    }
+    for (const lnk of (f.metadata?.links ?? []).slice(0, 2)) {
+      try {
+        const host = new URL(lnk.url).hostname.toLowerCase();
+        extraEntities.push({
+          id: `entity:url:${lnk.url.toLowerCase()}`,
+          label: lnk.label.slice(0, 18),
+          sublabel: host,
+          kind: 'other',
+          url: lnk.url,
+        });
+      } catch {
+        // Ignore malformed URL.
+      }
+    }
+
+    extraEntities.forEach((ent, entIdx) => {
+      if (!nodes.some((n) => n.id === ent.id)) {
+        const offsetAngle = angle + (entIdx - (extraEntities.length - 1) / 2) * 0.24;
+        const outerRx = Math.min(405, radiusX + 155);
+        const outerRy = Math.min(238, radiusY + 102);
+        nodes.push({
+          id: ent.id,
+          label: ent.label,
+          sublabel: ent.sublabel,
+          kind: ent.kind,
+          severity: 'info',
+          status: 'open',
+          source: `linked:${f.platform ?? f.type}`,
+          url: ent.url,
+          x: Math.round(centerX + Math.cos(offsetAngle) * outerRx),
+          y: Math.round(centerY + Math.sin(offsetAngle) * outerRy),
+        });
+      }
+      edges.push({
+        id: `edge:${nodeId}->${ent.id}`,
+        from: nodeId,
+        to: ent.id,
+        label: ent.label,
+      });
     });
   });
 

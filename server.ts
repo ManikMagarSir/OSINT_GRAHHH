@@ -3,15 +3,24 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInstantScanApp } from './src/scanner/app';
+import { seedAiConfigFromEnv } from './src/scanner/aiAgent';
+import { PostgresScanStore } from './src/scanner/postgresStore';
 import { SqliteScanStore } from './src/scanner/sqliteStore';
+import type { ScanStore } from './src/scanner/store';
 
 async function start(): Promise<void> {
   const port = Number.parseInt(process.env.PORT || '3000', 10);
   const isProd = process.env.NODE_ENV === 'production';
-  const host = process.env.BIND_HOST?.trim() || (isProd ? '0.0.0.0' : '127.0.0.1');
+  const host = process.env.BIND_HOST?.trim() || '0.0.0.0';
+  const databaseUrl = process.env.DATABASE_URL?.trim();
   const dbPath = process.env.SQLITE_PATH?.trim() || path.resolve('.data/exposure-audit.sqlite');
 
-  const store = new SqliteScanStore(dbPath);
+  const store: ScanStore = databaseUrl
+    ? new PostgresScanStore(databaseUrl)
+    : new SqliteScanStore(dbPath);
+  await store.init();
+  await seedAiConfigFromEnv(store);
+
   const app = createInstantScanApp({ store });
 
   if (isProd) {
@@ -32,13 +41,15 @@ async function start(): Promise<void> {
   }
 
   const server = app.listen(port, host, () => {
-    console.log(`Exposure Audit running at http://${host}:${port} (SQLite: ${dbPath})`);
+    const storageLabel = databaseUrl ? 'PostgreSQL (DATABASE_URL)' : `SQLite (${dbPath})`;
+    console.log(`Exposure Audit running at http://${host}:${port} [${storageLabel}]`);
   });
 
   const shutdown = () => {
     server.close();
-    store.close();
-    process.exit(0);
+    Promise.resolve(store.close()).finally(() => {
+      process.exit(0);
+    });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

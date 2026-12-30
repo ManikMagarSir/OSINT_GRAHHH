@@ -5,7 +5,84 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import type { FindingConfidence, FindingSeverity, FindingStatus } from './types';
-import { isHostInDomainScope, isPrivateOrReservedHostname, normalizeDomain } from './validation';
+
+const DOMAIN_LABEL_REGEX = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
+
+function isPrivateOrReservedHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (net.isIPv4(lower)) {
+    const octets = lower.split('.').map((o) => Number.parseInt(o, 10));
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (net.isIPv6(lower)) {
+    if (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fe80:') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeDomain(input: string): string {
+  const trimmed = input.trim().toLowerCase().replace(/\.+$/, '');
+  if (!trimmed || trimmed.length > 253) {
+    throw new Error('Domain must be between 1 and 253 characters.');
+  }
+  if (trimmed.includes('://') || trimmed.includes('/') || trimmed.includes(':') || trimmed.includes(' ')) {
+    throw new Error('Enter a bare domain name (for example, example.com) without scheme, port, or path.');
+  }
+  if (net.isIP(trimmed) !== 0) {
+    throw new Error('IP addresses are not accepted as domain targets.');
+  }
+  if (isPrivateOrReservedHostname(trimmed)) {
+    throw new Error('Private, loopback, and internal hostnames are not permitted.');
+  }
+  const labels = trimmed.split('.');
+  if (labels.length < 2) {
+    throw new Error('Domain must include a valid top-level domain (for example, example.com).');
+  }
+  for (const label of labels) {
+    if (!DOMAIN_LABEL_REGEX.test(label)) {
+      throw new Error(`Invalid domain label: "${label}".`);
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (/^\d+$/.test(tld) || tld.length < 2) {
+    throw new Error('Domain must end with a valid alphabetic top-level domain.');
+  }
+  return trimmed;
+}
+
+function isHostInDomainScope(candidateHost: string, baseDomain: string): boolean {
+  let host: string;
+  let apex: string;
+  try {
+    host = normalizeDomain(candidateHost);
+    apex = normalizeDomain(baseDomain);
+  } catch {
+    return false;
+  }
+  if (host === apex) return true;
+  return host.endsWith(`.${apex}`);
+}
 
 export interface PassiveFindingCandidate {
   type: string;
@@ -86,7 +163,7 @@ export const COMMON_DKIM_SELECTORS = [
 
 export function analyzeDnsSnapshot(snapshot: DnsSnapshot): PassiveFindingCandidate[] {
   const findings: PassiveFindingCandidate[] = [];
-  const source = 'gateway:passive_dns';
+  const source = 'scanner:passive_dns';
 
   for (const ip of snapshot.a) {
     findings.push({ type: 'dns_a', value: ip, source, confidence: 'verified', severity: 'info', status: 'open', platform: null });
@@ -186,7 +263,7 @@ export function analyzeDnsSnapshot(snapshot: DnsSnapshot): PassiveFindingCandida
 }
 
 export function analyzeDkimAndBimi(snapshot: DkimBimiSnapshot): PassiveFindingCandidate[] {
-  const source = 'gateway:passive_dns';
+  const source = 'scanner:passive_dns';
   const findings: PassiveFindingCandidate[] = [];
 
   if (snapshot.foundSelectors.length === 0) {
@@ -252,7 +329,7 @@ export function analyzeDkimAndBimi(snapshot: DkimBimiSnapshot): PassiveFindingCa
 }
 
 export function analyzeDnssecAndWildcard(snapshot: DnssecWildcardSnapshot): PassiveFindingCandidate[] {
-  const source = 'gateway:passive_dns';
+  const source = 'scanner:passive_dns';
   const findings: PassiveFindingCandidate[] = [];
 
   if (snapshot.dnssecStatus === 'enabled') {
@@ -313,7 +390,7 @@ export function analyzeDnssecAndWildcard(snapshot: DnssecWildcardSnapshot): Pass
 }
 
 export function analyzeTlsSnapshot(domain: string, snapshot: TlsSnapshot): PassiveFindingCandidate[] {
-  const source = 'gateway:passive_tls';
+  const source = 'scanner:passive_tls';
   if (!snapshot.reachable) {
     return snapshot.error
       ? [
@@ -403,7 +480,7 @@ export function analyzeTlsSnapshot(domain: string, snapshot: TlsSnapshot): Passi
 }
 
 export function analyzeHttpSecurity(snapshot: HttpSecuritySnapshot, now: Date = new Date()): PassiveFindingCandidate[] {
-  const source = 'gateway:passive_http';
+  const source = 'scanner:passive_http';
   if (!snapshot.reachable) {
     return snapshot.error
       ? [
@@ -736,7 +813,7 @@ function queryDnsRecordCount(serverIp: string, domain: string, rrType: number): 
     const qname = encodeDnsName(domain);
     const qmeta = Buffer.alloc(4);
     qmeta.writeUInt16BE(rrType, 0);
-    qmeta.writeUInt16BE(1, 2); // IN class
+    qmeta.writeUInt16BE(1, 2);
     const packet = Buffer.concat([header, qname, qmeta]);
 
     let settled = false;
@@ -897,7 +974,7 @@ function safeHttpsGet(
         timeout: 5000,
         headers: {
           Host: hostname,
-          'User-Agent': 'ExposureAuditGateway/1.0 (+passive-owner-check)',
+          'User-Agent': 'ExposureAudit/1.0 (+passive-osint)',
           Accept: 'text/plain,text/html,*/*;q=0.5',
         },
       },
@@ -981,7 +1058,6 @@ export async function collectHttpSecuritySnapshot(
         } catch {
           break;
         }
-        // Only follow same-domain HTTPS redirects to public IPs.
         if (nextUrl.protocol !== 'https:' || !isHostInDomainScope(nextUrl.hostname, domain)) {
           break;
         }

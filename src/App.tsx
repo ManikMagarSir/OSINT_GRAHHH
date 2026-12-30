@@ -15,6 +15,7 @@ import { AiToolTraceView } from './components/AiToolTraceView';
 import { OsintMediaCards } from './components/OsintMediaCards';
 import { ScanGraphView } from './components/ScanGraphView';
 import { ScanHistoryView } from './components/ScanHistoryView';
+import { WaybackPanel } from './components/WaybackPanel';
 import { tryDetectScanInput, type ScanInputType } from './shared/detect';
 
 interface LiveAiState {
@@ -38,8 +39,8 @@ interface BulkResultRow {
 
 const MAX_BULK_TARGETS = 20;
 
-type NavTab = 'scanner' | 'ai' | 'history';
-type ResultTab = 'overview' | 'findings' | 'graph' | 'trace';
+type NavTab = 'scanner' | 'wayback' | 'ai' | 'history';
+type ResultTab = 'overview' | 'wayback' | 'findings' | 'graph' | 'trace';
 type FindingFilter = 'all' | 'open' | 'accepted' | 'fixed' | 'high_plus' | 'unknown';
 
 const SEVERITY_TEXT_CLASS: Record<string, string> = {
@@ -51,9 +52,10 @@ const SEVERITY_TEXT_CLASS: Record<string, string> = {
 };
 
 const TYPE_DESCRIPTIONS: Record<ScanInputType, string> = {
-  domain: 'Site preview image, DNS, SPF/DMARC/DKIM/BIMI, DNSSEC, TLS, HTTP headers & security.txt',
+  domain: 'Site preview, DNS, SPF/DMARC/DKIM/BIMI, DNSSEC, TLS, HTTP headers, security.txt & Wayback leaks',
   email: 'Gravatar avatar & public profile, mail-domain DNS/BIMI logo & role-address check',
-  username: 'Public avatars, bios, links & profile discovery across 12 platforms',
+  username: 'Public avatars, bios, links, 12 platforms & Wayback historical snapshots',
+  phone: 'E.164 country/region, open-web directory mentions & WhatsApp/Telegram pivots',
 };
 
 export default function App() {
@@ -80,6 +82,7 @@ export default function App() {
   const [bulkText, setBulkText] = useState('');
   const [bulkResults, setBulkResults] = useState<BulkResultRow[]>([]);
   const [liveAi, setLiveAi] = useState<LiveAiState | null>(null);
+  const [storageBackend, setStorageBackend] = useState<'sqlite' | 'postgres'>('sqlite');
   const abortRef = useRef<AbortController | null>(null);
 
   const detected = useMemo(
@@ -118,9 +121,16 @@ export default function App() {
 
   const loadAiMeta = useCallback(async () => {
     try {
-      const [cfg, toolRes] = await Promise.all([scanApi.getAiConfig(), scanApi.listAiTools()]);
+      const [cfg, toolRes, health] = await Promise.all([
+        scanApi.getAiConfig(),
+        scanApi.listAiTools(),
+        scanApi.getHealth().catch(() => null),
+      ]);
       setAiConfig(cfg);
       setAiTools(toolRes.tools);
+      if (health?.storage === 'postgres' || health?.storage === 'sqlite') {
+        setStorageBackend(health.storage);
+      }
     } catch {
       // Surfacing happens during active actions.
     }
@@ -397,6 +407,10 @@ export default function App() {
   const getPivotTarget = useCallback(
     (node: ScanGraphNode): string | null => {
       if (!active || node.kind === 'target') return null;
+      if (node.id.startsWith('entity:')) {
+        const direct = tryDetectScanInput(node.url ?? node.sublabel);
+        if (direct && direct.value !== active.scan.inputValue) return direct.value;
+      }
       const match = active.report.findings.find((f) => `finding:${f.id}` === node.id);
       if (!match) return null;
       const candidates = [match.url, match.value];
@@ -433,7 +447,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100">
       <header className="border-b border-slate-800/90 bg-[#0b0f17]">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
           <button
             type="button"
             onClick={() => setNav('scanner')}
@@ -442,7 +456,7 @@ export default function App() {
             Exposure Audit
           </button>
 
-          <nav aria-label="Primary" className="flex items-center gap-6 text-sm font-medium">
+          <nav aria-label="Primary" className="flex items-center gap-4 sm:gap-6 text-sm font-medium">
             <button
               type="button"
               onClick={() => setNav('scanner')}
@@ -453,6 +467,17 @@ export default function App() {
               }`}
             >
               Scanner
+            </button>
+            <button
+              type="button"
+              onClick={() => setNav('wayback')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                nav === 'wayback'
+                  ? 'border-emerald-500 text-slate-100'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Wayback
             </button>
             <button
               type="button"
@@ -507,7 +532,7 @@ export default function App() {
                   Public OSINT lookup
                 </h1>
                 <p className="text-sm text-slate-400 max-w-3xl">
-                  Enter a domain, email, or username to gather public profiles, images, and metadata, then click any card to dig deeper.
+                  Enter a domain, email, username, or phone number to gather public profiles, images, and connected OSINT, then click any card to dig deeper.
                 </p>
               </div>
 
@@ -518,10 +543,10 @@ export default function App() {
                       <Search className="h-4 w-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="text"
-                        aria-label="Domain, email, or username"
+                        aria-label="Domain, email, username, or phone"
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
-                        placeholder="example.com, you@example.com, or handle"
+                        placeholder="example.com, you@example.com, handle, or +14155552671"
                         autoFocus
                         className="w-full h-11 pl-10 pr-4 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm font-mono text-slate-100 placeholder:text-slate-500"
                       />
@@ -537,6 +562,7 @@ export default function App() {
                       <option value="domain">Domain</option>
                       <option value="email">Email</option>
                       <option value="username">Username</option>
+                      <option value="phone">Phone</option>
                     </select>
 
                     <button
@@ -623,7 +649,7 @@ export default function App() {
                           {TYPE_DESCRIPTIONS[detected.type]}
                         </span>
                       ) : (
-                        <span>Auto-detects domains, emails, and usernames. No login or verification required.</span>
+                        <span>Auto-detects domains, emails, usernames, and phone numbers. No login required.</span>
                       )}
                     </div>
                     <div className="text-[11px] font-mono text-slate-500">
@@ -635,9 +661,9 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setNav('ai')}
-                          className="text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer"
+                          className="text-left text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer"
                         >
-                          Configure OpenAI-compatible API in AI tab to enable autonomous AI Scan ({aiTools.length || 13} tools ready)
+                          Configure OpenAI-compatible API in AI tab to enable autonomous AI Scan ({aiTools.length || 24} tools ready)
                         </button>
                       )}
                     </div>
@@ -786,7 +812,7 @@ export default function App() {
 
             {scanning && !liveAi && bulkResults.length === 0 && (
               <div className="border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-300">
-                Running passive checks and saving results to SQLite…
+                Running passive checks and saving results to {storageBackend === 'postgres' ? 'PostgreSQL' : 'SQLite'}…
               </div>
             )}
 
@@ -838,6 +864,18 @@ export default function App() {
                       {(
                         [
                           ['overview', 'Overview'],
+                          ...(active.scan.inputType === 'domain' || active.scan.inputType === 'username'
+                            ? ([
+                                [
+                                  'wayback',
+                                  `Wayback (${
+                                    active.report.findings.filter(
+                                      (f) => f.type === 'wayback_leaked_file' || f.type === 'wayback_archived_page',
+                                    ).length
+                                  })`,
+                                ],
+                              ] as const)
+                            : []),
                           ['findings', `All findings (${active.report.findingsCount})`],
                           ['graph', 'Graph'],
                           ...(active.ai ? ([['trace', `Tool trace (${active.ai.toolTrace.length})`]] as const) : []),
@@ -917,6 +955,17 @@ export default function App() {
                     onPivot={(target, type, mode) => executeScan(target, type, mode)}
                   />
                 )}
+
+                {resultTab === 'wayback' &&
+                  (active.scan.inputType === 'domain' || active.scan.inputType === 'username') && (
+                    <WaybackPanel
+                      mode="embedded"
+                      initialTarget={active.scan.inputValue}
+                      initialType={active.scan.inputType}
+                      scanFindings={active.report.findings}
+                      onPivot={(target, type, mode) => executeScan(target, type, mode)}
+                    />
+                  )}
 
                 {resultTab === 'findings' && (
                   <div className="space-y-3">
@@ -1105,6 +1154,13 @@ export default function App() {
           </>
         )}
 
+        {nav === 'wayback' && (
+          <WaybackPanel
+            mode="standalone"
+            onPivot={(target, type, mode) => executeScan(target, type, mode)}
+          />
+        )}
+
         {nav === 'ai' && (
           <AiSettingsView
             config={aiConfig}
@@ -1121,7 +1177,13 @@ export default function App() {
             <div className="space-y-1">
               <h1 className="text-2xl font-semibold tracking-tight text-slate-100">Scan history</h1>
               <p className="text-sm text-slate-400">
-                Stored locally in SQLite (<span className="font-mono text-xs text-slate-300">.data/exposure-audit.sqlite</span>).
+                {storageBackend === 'postgres' ? (
+                  <>Stored in PostgreSQL (<span className="font-mono text-xs text-slate-300">DATABASE_URL</span>).</>
+                ) : (
+                  <>
+                    Stored locally in SQLite (<span className="font-mono text-xs text-slate-300">.data/exposure-audit.sqlite</span>).
+                  </>
+                )}
               </p>
             </div>
             <ScanHistoryView

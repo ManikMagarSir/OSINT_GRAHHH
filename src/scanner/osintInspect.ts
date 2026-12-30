@@ -26,7 +26,7 @@ export interface OsintInspectPivot {
 
 export interface OsintInspectResult {
   ok: boolean;
-  kind: 'github' | 'profile' | 'email' | 'domain' | 'url';
+  kind: 'github' | 'profile' | 'email' | 'domain' | 'phone' | 'wayback' | 'url';
   title: string;
   subtitle: string | null;
   imageUrl: string | null;
@@ -141,6 +141,159 @@ export async function inspectOsintEntity(
   const noopCtx = { recordFinding: () => {}, fetchImpl };
   const pivots: OsintInspectPivot[] = [];
   const seenPivots = new Set<string>();
+
+  // 0a) Wayback Machine snapshot inspection (archived web pages & leaked files).
+  const waybackMatch = rawUrl?.match(/^https?:\/\/web\.archive\.org\/web\/(\d{4,14})(?:[a-z_]*)\/(https?:\/\/.+)$/i);
+  if (platform === 'wayback' || waybackMatch) {
+    const timestamp = waybackMatch?.[1] ?? '';
+    const originalUrl =
+      sanitizeExternalUrl(waybackMatch?.[2]) ??
+      (rawValue ? sanitizeExternalUrl(rawValue) : null) ??
+      (rawUrl && !waybackMatch ? sanitizeExternalUrl(rawUrl) : null);
+
+    if (!originalUrl) {
+      return {
+        ok: false,
+        kind: 'wayback',
+        title: 'Invalid Wayback target',
+        subtitle: 'Wayback Machine',
+        imageUrl: null,
+        url: rawUrl,
+        summary: 'Provide a valid public archived URL to inspect.',
+        details: [],
+        stats: [],
+        links: [],
+        emails: [],
+        repos: [],
+        highlights: [],
+        pivots: [],
+        error: 'Invalid Wayback URL.',
+      };
+    }
+
+    const snap = await executeOsintTool(
+      'wayback_page_snapshot',
+      timestamp ? { url: originalUrl, timestamp } : { url: originalUrl },
+      noopCtx,
+    );
+
+    const archiveUrl = sanitizeExternalUrl(snap.data.archiveUrl) ?? rawUrl ?? originalUrl;
+    const emailsFound = ((snap.data.emails ?? []) as string[]).map((em) => ({
+      email: em,
+      context: 'Archived Wayback snapshot',
+    }));
+    const phonesFound = (snap.data.phones ?? []) as string[];
+    const socials = (snap.data.socialProfiles ?? []) as Array<{ platform: string; url: string }>;
+    const trackers = (snap.data.trackerIds ?? []) as string[];
+    const externalDomains = (snap.data.externalDomains ?? []) as string[];
+
+    for (const em of emailsFound) addPivot(pivots, seenPivots, em.email, em.email, 'email');
+    for (const ph of phonesFound) addPivot(pivots, seenPivots, ph, ph, 'phone');
+    try {
+      const origHost = new URL(originalUrl).hostname;
+      addPivot(pivots, seenPivots, origHost, origHost, 'domain');
+    } catch {
+      // Ignore invalid host.
+    }
+    for (const ext of externalDomains.slice(0, 6)) addPivot(pivots, seenPivots, ext, ext, 'domain');
+
+    const details: Array<{ label: string; value: string }> = [
+      { label: 'Original URL', value: originalUrl },
+      { label: 'Snapshot timestamp', value: String(snap.data.timestamp ?? (timestamp || 'Latest')) },
+    ];
+    if (snap.data.title) details.push({ label: 'Archived title', value: String(snap.data.title) });
+    if (snap.data.excerpt) {
+      details.push({ label: 'Extracted excerpt', value: String(snap.data.excerpt).slice(0, 700) });
+    }
+
+    const highlights: Array<{ label: string; items: string[] }> = [];
+    if (phonesFound.length > 0) highlights.push({ label: 'Archived Phone Numbers', items: phonesFound });
+    if (trackers.length > 0) highlights.push({ label: 'Tracker / Verification IDs', items: trackers });
+    if (externalDomains.length > 0) {
+      highlights.push({ label: 'Referenced External Domains', items: externalDomains.slice(0, 15) });
+    }
+
+    return {
+      ok: snap.ok,
+      kind: 'wayback',
+      title: String(snap.data.title || new URL(originalUrl).pathname || originalUrl),
+      subtitle: `Wayback Snapshot · ${String(snap.data.timestamp ?? (timestamp || 'latest'))}`,
+      imageUrl: null,
+      url: archiveUrl,
+      summary: snap.summary,
+      details,
+      stats: [
+        { label: 'Emails', value: emailsFound.length },
+        { label: 'Phones', value: phonesFound.length },
+        { label: 'Socials', value: socials.length },
+        { label: 'Ext domains', value: externalDomains.length },
+      ],
+      links: [
+        { label: 'Open in Wayback Machine', url: archiveUrl },
+        { label: 'Original URL', url: originalUrl },
+        ...socials.map((s) => ({ label: s.platform, url: s.url })),
+      ],
+      emails: emailsFound,
+      repos: [],
+      highlights,
+      pivots,
+      error: snap.ok ? undefined : snap.summary,
+    };
+  }
+
+  // 0) Phone entity deep dive — E.164 region + open-web search + messaging pivots.
+  if (req.inputType === 'phone' && !rawUrl && rawValue) {
+    const phoneRes = await executeOsintTool('phone_osint_lookup', { phone: rawValue }, noopCtx);
+    const mentions = (phoneRes.data.publicMentions ?? []) as Array<{
+      title: string;
+      url: string;
+      domain: string;
+      snippet: string;
+    }>;
+    const messagingLinks = (phoneRes.data.messagingLinks ?? []) as Array<{ platform: string; url: string }>;
+    const linkedEmails = (phoneRes.data.linkedEmails ?? []) as string[];
+    const linkedDomains = (phoneRes.data.linkedDomains ?? []) as string[];
+    for (const d of linkedDomains) addPivot(pivots, seenPivots, d, d, 'domain');
+    for (const em of linkedEmails) addPivot(pivots, seenPivots, em, em, 'email');
+
+    const callerReg = (phoneRes.data.callerRegistry ?? {}) as { status?: string; data?: { carrier?: string; line_type?: string } };
+    const callerLabel =
+      callerReg.status === 'ok' && callerReg.data?.carrier
+        ? `${callerReg.data.carrier}${callerReg.data.line_type ? ` (${callerReg.data.line_type})` : ''}`
+        : 'unknown (no private Truecaller/CNAM API configured — showing open-web mentions only)';
+
+    return {
+      ok: phoneRes.ok,
+      kind: 'phone',
+      title: String(phoneRes.data.normalized ?? rawValue),
+      subtitle: `Phone · ${String(phoneRes.data.countryName ?? 'E.164')}`,
+      imageUrl: null,
+      url: null,
+      summary: phoneRes.summary,
+      details: [
+        { label: 'Region', value: String(phoneRes.data.countryName ?? 'Unknown') },
+        { label: 'Timezone hint', value: String(phoneRes.data.timezoneHint ?? 'Unknown') },
+        { label: 'Caller ID (Truecaller / CNAM)', value: callerLabel },
+        { label: 'Search variants', value: ((phoneRes.data.searchVariants ?? []) as string[]).join(', ') },
+      ],
+      stats: [
+        { label: 'Web mentions', value: mentions.length },
+        { label: 'Linked domains', value: linkedDomains.length },
+        { label: 'Linked emails', value: linkedEmails.length },
+      ],
+      links: [
+        ...messagingLinks.map((m) => ({ label: m.platform, url: m.url })),
+        ...mentions.slice(0, 6).map((m) => ({ label: m.domain, url: m.url })),
+      ],
+      emails: linkedEmails.map((em) => ({ email: em, context: 'Public web mention' })),
+      repos: [],
+      highlights:
+        mentions.length > 0
+          ? [{ label: 'Public Web Mentions', items: mentions.map((m) => `${m.title} — ${m.url}`) }]
+          : [],
+      pivots,
+    };
+  }
 
   // 1) GitHub deep dive — profile + repos + public commit author emails.
   const ghHandle = extractGithubHandle(req);

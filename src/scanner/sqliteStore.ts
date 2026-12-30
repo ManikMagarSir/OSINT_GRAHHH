@@ -3,114 +3,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ScanInputType } from '../shared/detect';
-import type { FindingConfidence, FindingSeverity, FindingStatus, ScanSummary } from '../gateway/types';
+import {
+  findingIdentity,
+  type AiConfigRecord,
+  type AiToolTraceEntry,
+  type FindingMetadata,
+  type InstantFindingCandidate,
+  type ScanAiRunRecord,
+  type ScanMode,
+  type ScanRecord,
+  type ScanStore,
+  type StoredFinding,
+} from './store';
+import type { FindingConfidence, FindingSeverity, FindingStatus, ScanSummary } from './types';
 
-export interface FindingMetadata {
-  displayName?: string | null;
-  bio?: string | null;
-  location?: string | null;
-  company?: string | null;
-  website?: string | null;
-  joinedAt?: string | null;
-  pageTitle?: string | null;
-  pageDescription?: string | null;
-  faviconUrl?: string | null;
-  stats?: Array<{ label: string; value: string | number }>;
-  links?: Array<{ label: string; url: string }>;
-  emails?: string[];
-  repos?: Array<{
-    name: string;
-    description?: string | null;
-    language?: string | null;
-    stars?: number;
-    url?: string | null;
-  }>;
-}
+export type {
+  AiConfigRecord,
+  AiToolTraceEntry,
+  FindingMetadata,
+  InstantFindingCandidate,
+  ScanAiRunRecord,
+  ScanMode,
+  ScanRecord,
+  ScanStore,
+  StoredFinding,
+};
 
-export interface InstantFindingCandidate {
-  type: string;
-  value: string;
-  source: string;
-  confidence: FindingConfidence;
-  severity: FindingSeverity;
-  status: FindingStatus;
-  platform: string | null;
-  url?: string | null;
-  imageUrl?: string | null;
-  metadata?: FindingMetadata | null;
-  evidence?: string | null;
-  fixStep?: string | null;
-}
-
-export type ScanMode = 'passive' | 'ai';
-
-export interface ScanRecord {
-  id: string;
-  inputValue: string;
-  inputType: ScanInputType;
-  mode: ScanMode;
-  status: 'running' | 'completed' | 'failed';
-  summary: ScanSummary | null;
-  error: string | null;
-  startedAt: string;
-  finishedAt: string | null;
-}
-
-export interface AiConfigRecord {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  updatedAt: string;
-}
-
-export interface AiToolTraceEntry {
-  step: number;
-  tool: string;
-  args: Record<string, unknown>;
-  ok: boolean;
-  summary: string;
-  durationMs: number;
-  resultPreview: string;
-}
-
-export interface ScanAiRunRecord {
-  scanId: string;
-  model: string;
-  baseUrl: string;
-  summary: string;
-  toolTrace: AiToolTraceEntry[];
-  steps: number;
-  createdAt: string;
-}
-
-export interface StoredFinding {
-  id: string;
-  scanId: string;
-  inputValue: string;
-  inputType: ScanInputType;
-  type: string;
-  value: string;
-  source: string;
-  confidence: FindingConfidence;
-  severity: FindingSeverity;
-  status: FindingStatus;
-  platform: string | null;
-  url: string | null;
-  imageUrl: string | null;
-  metadata: FindingMetadata | null;
-  evidence: string | null;
-  fixStep: string | null;
-  riskNote: string | null;
-  firstSeen: string;
-  lastSeen: string;
-  updatedAt: string;
-}
-
-function findingIdentity(type: string, value: string, platform: string | null): string {
-  return `${type.toLowerCase()}::${(platform ?? '').toLowerCase()}::${value.toLowerCase()}`;
-}
-
-export class SqliteScanStore {
+export class SqliteScanStore implements ScanStore {
+  readonly backend = 'sqlite' as const;
   private readonly db: DatabaseSync;
 
   constructor(dbPath: string = process.env.SQLITE_PATH?.trim() || path.resolve('.data/exposure-audit.sqlite')) {
@@ -123,12 +43,16 @@ export class SqliteScanStore {
     this.migrate();
   }
 
+  init(): void {
+    // Schema initialization completes synchronously in constructor.
+  }
+
   private migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS scans (
         id TEXT PRIMARY KEY,
         input_value TEXT NOT NULL,
-        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username')),
+        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
         mode TEXT NOT NULL DEFAULT 'passive',
         status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
         summary_json TEXT,
@@ -144,7 +68,7 @@ export class SqliteScanStore {
         id TEXT PRIMARY KEY,
         scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
         input_value TEXT NOT NULL,
-        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username')),
+        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
         type TEXT NOT NULL,
         value TEXT NOT NULL,
         source TEXT NOT NULL,
@@ -190,6 +114,92 @@ export class SqliteScanStore {
     this.ensureColumn('findings', 'metadata_json', 'TEXT');
     this.ensureColumn('findings', 'evidence', 'TEXT');
     this.ensureColumn('findings', 'fix_step', 'TEXT');
+    this.ensurePhoneInputTypeConstraint();
+  }
+
+  private ensurePhoneInputTypeConstraint(): void {
+    const scanTbl = this.db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scans'`)
+      .get() as { sql?: string } | undefined;
+    const findTbl = this.db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'`)
+      .get() as { sql?: string } | undefined;
+    if (scanTbl?.sql?.includes("'phone'") && findTbl?.sql?.includes("'phone'")) {
+      return;
+    }
+
+    this.db.exec('PRAGMA foreign_keys = OFF;');
+    this.db.exec('BEGIN');
+    try {
+      if (scanTbl?.sql && !scanTbl.sql.includes("'phone'")) {
+        this.db.exec(`
+          CREATE TABLE scans_new (
+            id TEXT PRIMARY KEY,
+            input_value TEXT NOT NULL,
+            input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+            mode TEXT NOT NULL DEFAULT 'passive',
+            status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+            summary_json TEXT,
+            error TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+          );
+          INSERT INTO scans_new (id, input_value, input_type, mode, status, summary_json, error, started_at, finished_at)
+          SELECT id, input_value, input_type, COALESCE(mode, 'passive'), status, summary_json, error, started_at, finished_at FROM scans;
+          DROP TABLE scans;
+          ALTER TABLE scans_new RENAME TO scans;
+          CREATE INDEX IF NOT EXISTS idx_scans_input ON scans (input_type, input_value, started_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_scans_started ON scans (started_at DESC);
+        `);
+      }
+
+      if (findTbl?.sql && !findTbl.sql.includes("'phone'")) {
+        this.db.exec(`
+          CREATE TABLE findings_new (
+            id TEXT PRIMARY KEY,
+            scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            input_value TEXT NOT NULL,
+            input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+            type TEXT NOT NULL,
+            value TEXT NOT NULL,
+            source TEXT NOT NULL,
+            confidence TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            status TEXT NOT NULL,
+            platform TEXT,
+            url TEXT,
+            image_url TEXT,
+            metadata_json TEXT,
+            evidence TEXT,
+            fix_step TEXT,
+            risk_note TEXT,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO findings_new (
+            id, scan_id, input_value, input_type, type, value, source, confidence, severity,
+            status, platform, url, image_url, metadata_json, evidence, fix_step, risk_note,
+            first_seen, last_seen, updated_at
+          )
+          SELECT
+            id, scan_id, input_value, input_type, type, value, source, confidence, severity,
+            status, platform, url, image_url, metadata_json, evidence, fix_step, risk_note,
+            first_seen, last_seen, updated_at
+          FROM findings;
+          DROP TABLE findings;
+          ALTER TABLE findings_new RENAME TO findings;
+          CREATE INDEX IF NOT EXISTS idx_findings_scan ON findings (scan_id);
+          CREATE INDEX IF NOT EXISTS idx_findings_input ON findings (input_type, input_value);
+        `);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON;');
+    }
   }
 
   private ensureColumn(table: 'scans' | 'findings', column: string, definition: string): void {
