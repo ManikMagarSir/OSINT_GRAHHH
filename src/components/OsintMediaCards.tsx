@@ -33,12 +33,25 @@ function getDisplayTitle(f: RankedScanFinding): string {
   if (f.metadata?.displayName) return f.metadata.displayName;
   if (f.platform === 'website' && f.metadata?.pageTitle) return f.metadata.pageTitle;
   if (f.platform && f.type === 'username_profile_found') return f.platform;
+  if (f.type === 'breach_record_exposed') return f.platform ? `${f.platform} breach` : f.value;
+  if (f.type === 'paste_leak_mention') return f.platform ? `${f.platform} paste` : f.value;
+  if (f.type === 'ip_profile_intel') return `IP ${f.value}`;
+  if (f.type === 'ip_open_ports') return 'Open ports (Shodan)';
+  if (f.type === 'ip_known_cve') return 'CVE candidates (Shodan)';
+  if (f.type === 'domain_favicon_hash') return 'Favicon fingerprint';
+  if (f.type === 'tls_san_domains') return 'TLS SAN hostnames';
   return f.type;
 }
 
 function getMonogram(f: RankedScanFinding): string {
   if (f.type === 'wayback_leaked_file') return 'WB!';
   if (f.type === 'wayback_archived_page') return 'WB';
+  if (f.type === 'ip_profile_intel' || f.type === 'ip_open_ports') return 'IP';
+  if (f.type === 'ip_known_cve') return 'CVE';
+  if (f.type === 'breach_record_exposed') return 'PWN';
+  if (f.type === 'paste_leak_mention') return 'PST';
+  if (f.type === 'domain_favicon_hash') return 'FAV';
+  if (f.type === 'tls_san_domains') return 'SAN';
   const source = f.metadata?.displayName || f.platform || f.value || '?';
   return source.trim().slice(0, 2).toUpperCase();
 }
@@ -102,7 +115,14 @@ export function OsintMediaCards({
         f.type === 'username_profile_found' ||
         f.type === 'email_gravatar_public' ||
         f.type === 'domain_site_profile' ||
+        f.type === 'domain_favicon_hash' ||
+        f.type === 'tls_san_domains' ||
         f.type === 'bimi_present' ||
+        f.type === 'ip_profile_intel' ||
+        f.type === 'ip_open_ports' ||
+        f.type === 'ip_known_cve' ||
+        f.type === 'breach_record_exposed' ||
+        f.type === 'paste_leak_mention' ||
         f.type === 'phone_region_intel' ||
         f.type === 'phone_web_mention' ||
         f.type === 'wayback_leaked_file' ||
@@ -112,9 +132,16 @@ export function OsintMediaCards({
     )
     .sort((a, b) => {
       const score = (f: RankedScanFinding): number => {
-        if (f.type === 'phone_region_intel' || f.type === 'domain_site_profile' || f.type === 'email_gravatar_public') return 0;
-        if (f.type === 'wayback_leaked_file') return 1;
-        if (f.imageUrl) return 2;
+        if (
+          f.type === 'ip_profile_intel' ||
+          f.type === 'phone_region_intel' ||
+          f.type === 'domain_site_profile' ||
+          f.type === 'email_gravatar_public'
+        ) {
+          return 0;
+        }
+        if (f.type === 'breach_record_exposed' || f.type === 'ip_known_cve' || f.type === 'wayback_leaked_file') return 1;
+        if (f.imageUrl || f.type === 'ip_open_ports' || f.type === 'domain_favicon_hash') return 2;
         if (f.type === 'phone_web_mention' || f.type === 'wayback_archived_page') return 4;
         return 3;
       };
@@ -142,9 +169,11 @@ export function OsintMediaCards({
           ? scanInputValue
           : finding.type === 'phone_region_intel' && scanInputType === 'phone'
             ? scanInputValue
-            : finding.type === 'domain_site_profile'
+            : finding.type === 'ip_profile_intel' && scanInputType === 'ip'
               ? scanInputValue
-              : finding.value;
+              : finding.type === 'domain_site_profile'
+                ? scanInputValue
+                : finding.value;
 
       const res = await scanApi.inspectEntity({
         platform: finding.platform,
@@ -165,7 +194,7 @@ export function OsintMediaCards({
       const match = finding.url.match(/github\.com\/([^/?#]+)/i);
       if (match?.[1]) return match[1];
     }
-    if (finding.type === 'domain_site_profile') return scanInputValue;
+    if (finding.type === 'domain_site_profile' || finding.type === 'ip_profile_intel') return scanInputValue;
     if (finding.type === 'email_gravatar_public' && scanInputType === 'email') return scanInputValue;
     return finding.url || finding.value || scanInputValue;
   }

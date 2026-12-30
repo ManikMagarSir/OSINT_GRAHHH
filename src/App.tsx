@@ -1,9 +1,11 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, ExternalLink, List, RefreshCw, Search, Sparkles, Square } from 'lucide-react';
+import { Download, ExternalLink, List, Printer, RefreshCw, Search, Sparkles, Square } from 'lucide-react';
 import {
   scanApi,
   type AiConfigView,
   type AiToolTraceEntry,
+  type CaseDossierPayload,
+  type CaseListItem,
   type OsintToolInfo,
   type RankedScanFinding,
   type ScanGraphNode,
@@ -12,6 +14,7 @@ import {
 } from './api';
 import { AiSettingsView } from './components/AiSettingsView';
 import { AiToolTraceView } from './components/AiToolTraceView';
+import { CaseDossierView } from './components/CaseDossierView';
 import { OsintMediaCards } from './components/OsintMediaCards';
 import { ScanGraphView } from './components/ScanGraphView';
 import { ScanHistoryView } from './components/ScanHistoryView';
@@ -40,7 +43,7 @@ interface BulkResultRow {
 const MAX_BULK_TARGETS = 20;
 
 type NavTab = 'scanner' | 'wayback' | 'ai' | 'history';
-type ResultTab = 'overview' | 'wayback' | 'findings' | 'graph' | 'trace';
+type ResultTab = 'overview' | 'dossier' | 'wayback' | 'findings' | 'graph' | 'trace';
 type FindingFilter = 'all' | 'open' | 'accepted' | 'fixed' | 'high_plus' | 'unknown';
 
 const SEVERITY_TEXT_CLASS: Record<string, string> = {
@@ -52,8 +55,9 @@ const SEVERITY_TEXT_CLASS: Record<string, string> = {
 };
 
 const TYPE_DESCRIPTIONS: Record<ScanInputType, string> = {
-  domain: 'Site preview, DNS, SPF/DMARC/DKIM/BIMI, DNSSEC, TLS, HTTP headers, security.txt & Wayback leaks',
-  email: 'Gravatar avatar & public profile, mail-domain DNS/BIMI logo & role-address check',
+  domain: 'Site preview, DNS, SPF/DMARC/DKIM/BIMI, DNSSEC, TLS SANs, HTTP headers, favicon hash, breach & Wayback leaks',
+  ip: 'PTR reverse DNS, RDAP/ASN ownership, geo, Shodan open ports & CVEs, and port 443 TLS SANs',
+  email: 'Gravatar avatar & public profile, breach & paste leak metadata, mail-domain DNS/BIMI logo & role check',
   username: 'Public avatars, bios, links, 12 platforms & Wayback historical snapshots',
   phone: 'E.164 country/region, open-web directory mentions & WhatsApp/Telegram pivots',
 };
@@ -68,6 +72,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [active, setActive] = useState<ScanPayload | null>(null);
+  const [activeDossier, setActiveDossier] = useState<CaseDossierPayload | null>(null);
+  const [cases, setCases] = useState<CaseListItem[]>([]);
   const [history, setHistory] = useState<ScanRecord[]>([]);
   const [aiConfig, setAiConfig] = useState<AiConfigView | null>(null);
   const [aiTools, setAiTools] = useState<OsintToolInfo[]>([]);
@@ -112,8 +118,12 @@ export default function App() {
 
   const loadHistory = useCallback(async () => {
     try {
-      const res = await scanApi.listScans(50);
-      setHistory(res.scans);
+      const [scansRes, casesRes] = await Promise.all([
+        scanApi.listScans(50),
+        scanApi.listCases(50).catch(() => ({ cases: [] as CaseListItem[] })),
+      ]);
+      setHistory(scansRes.scans);
+      setCases(casesRes.cases);
     } catch {
       // Surfacing happens during active actions.
     }
@@ -145,7 +155,12 @@ export default function App() {
     abortRef.current?.abort();
   }
 
-  async function executeScan(inputValue: string, inputType?: ScanInputType, mode: 'passive' | 'ai' = 'passive') {
+  async function executeScan(
+    inputValue: string,
+    inputType?: ScanInputType,
+    mode: 'passive' | 'ai' = 'passive',
+    caseId?: string | null,
+  ) {
     if (mode === 'ai' && !aiConfig?.configured) {
       setError('Add your OpenAI-compatible API URL and model below to run an AI scan.');
       setNav('ai');
@@ -202,17 +217,24 @@ export default function App() {
               ),
           },
           controller.signal,
+          caseId,
         );
       } else {
-        payload = await scanApi.runScan(inputValue, inputType);
+        payload = await scanApi.runScan(inputValue, inputType, caseId);
       }
       setActive(payload);
+      setActiveDossier(payload.caseDossier ?? null);
       setQuery(payload.scan.inputValue);
       syncDrafts(payload);
       setFilter('all');
       setSearchText('');
       setNav('scanner');
       setResultTab('overview');
+      if (caseId && payload.caseDossier && payload.caseDossier.report.targetsCount > 1) {
+        setNotice(
+          `Added ${payload.scan.inputValue} to dossier "${payload.caseDossier.caseRecord.title}" (${payload.caseDossier.report.targetsCount} targets merged).`,
+        );
+      }
       await loadHistory();
     } catch (err) {
       if (controller.signal.aborted) {
@@ -289,6 +311,7 @@ export default function App() {
 
     if (lastPayload) {
       setActive(lastPayload);
+      setActiveDossier(lastPayload.caseDossier ?? null);
       syncDrafts(lastPayload);
       setResultTab('overview');
     }
@@ -305,21 +328,59 @@ export default function App() {
     executeScan(query, forcedType === 'auto' ? undefined : forcedType, 'passive');
   }
 
-  async function handleOpenScan(scanId: string) {
+  async function handleOpenScan(scanId: string, preferredTab?: ResultTab) {
     setError(null);
     setNotice(null);
     try {
       const payload = await scanApi.getScan(scanId);
       setActive(payload);
+      setActiveDossier(payload.caseDossier ?? null);
       syncDrafts(payload);
       setQuery(payload.scan.inputValue);
       setForcedType(payload.scan.inputType);
       setFilter('all');
       setSearchText('');
       setNav('scanner');
-      setResultTab('overview');
+      setResultTab(preferredTab ?? 'overview');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not open scan.');
+    }
+  }
+
+  async function handleOpenCase(caseId: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      const dossier = await scanApi.getCase(caseId);
+      setActiveDossier(dossier);
+      const latestScan = dossier.scans[0];
+      if (latestScan) {
+        const scanPayload = await scanApi.getScan(latestScan.id);
+        setActive(scanPayload);
+        syncDrafts(scanPayload);
+        setQuery(scanPayload.scan.inputValue);
+        setForcedType(scanPayload.scan.inputType);
+      }
+      setNav('scanner');
+      setResultTab('dossier');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open case dossier.');
+    }
+  }
+
+  async function handleDeleteCase(caseId: string) {
+    setError(null);
+    try {
+      await scanApi.deleteCase(caseId);
+      if (activeDossier?.caseRecord.id === caseId) {
+        setActiveDossier(null);
+      }
+      if (active?.scan.caseId === caseId) {
+        setActive(null);
+      }
+      await loadHistory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete case dossier.');
     }
   }
 
@@ -329,6 +390,7 @@ export default function App() {
       await scanApi.deleteScan(scanId);
       if (active?.scan.id === scanId) {
         setActive(null);
+        setActiveDossier(null);
       }
       await loadHistory();
     } catch (err) {
@@ -351,6 +413,7 @@ export default function App() {
       );
       const refreshed = await scanApi.getScan(active.scan.id);
       setActive(refreshed);
+      setActiveDossier(refreshed.caseDossier ?? null);
       syncDrafts(refreshed);
       setNotice(`Saved triage for ${finding.type}.`);
     } catch (err) {
@@ -360,21 +423,33 @@ export default function App() {
     }
   }
 
+  function downloadBlob(text: string, mime: string, filename: string) {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
   async function handleExportMarkdown() {
     if (!active) return;
     setExporting(true);
     setError(null);
     try {
-      const md = await scanApi.getMarkdownReport(active.scan.id);
-      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `exposure-${active.scan.inputValue.replaceAll(/[^a-z0-9._-]/gi, '_')}.md`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      const useDossier = Boolean(activeDossier && activeDossier.scans.length > 1);
+      const md =
+        useDossier && activeDossier
+          ? await scanApi.getCaseMarkdownReport(activeDossier.caseRecord.id)
+          : await scanApi.getMarkdownReport(active.scan.id);
+      const base = (useDossier && activeDossier ? activeDossier.caseRecord.rootTarget : active.scan.inputValue).replaceAll(
+        /[^a-z0-9._-]/gi,
+        '_',
+      );
+      downloadBlob(md, 'text/markdown;charset=utf-8', `${useDossier ? 'dossier' : 'exposure'}-${base}.md`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Export failed.');
     } finally {
@@ -387,21 +462,48 @@ export default function App() {
     setExporting(true);
     setError(null);
     try {
-      const jsonText = await scanApi.getJsonReport(active.scan.id);
-      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `exposure-${active.scan.inputValue.replaceAll(/[^a-z0-9._-]/gi, '_')}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      const useDossier = Boolean(activeDossier && activeDossier.scans.length > 1);
+      const jsonText =
+        useDossier && activeDossier
+          ? await scanApi.getCaseJsonReport(activeDossier.caseRecord.id)
+          : await scanApi.getJsonReport(active.scan.id);
+      const base = (useDossier && activeDossier ? activeDossier.caseRecord.rootTarget : active.scan.inputValue).replaceAll(
+        /[^a-z0-9._-]/gi,
+        '_',
+      );
+      downloadBlob(jsonText, 'application/json;charset=utf-8', `${useDossier ? 'dossier' : 'exposure'}-${base}.json`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'JSON export failed.');
     } finally {
       setExporting(false);
     }
+  }
+
+  async function handleExportHtml() {
+    if (!active) return;
+    setExporting(true);
+    setError(null);
+    try {
+      const useDossier = Boolean(activeDossier && activeDossier.scans.length > 1);
+      const htmlText =
+        useDossier && activeDossier
+          ? await scanApi.getCaseHtmlReport(activeDossier.caseRecord.id)
+          : await scanApi.getHtmlReport(active.scan.id);
+      const base = (useDossier && activeDossier ? activeDossier.caseRecord.rootTarget : active.scan.inputValue).replaceAll(
+        /[^a-z0-9._-]/gi,
+        '_',
+      );
+      downloadBlob(htmlText, 'text/html;charset=utf-8', `${useDossier ? 'dossier' : 'exposure'}-${base}.html`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'HTML export failed.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function handlePrintPdf() {
+    if (!active) return;
+    window.print();
   }
 
   const getPivotTarget = useCallback(
@@ -411,7 +513,10 @@ export default function App() {
         const direct = tryDetectScanInput(node.url ?? node.sublabel);
         if (direct && direct.value !== active.scan.inputValue) return direct.value;
       }
-      const match = active.report.findings.find((f) => `finding:${f.id}` === node.id);
+      const sourceFindings = activeDossier?.report.findings ?? active.report.findings;
+      const match = sourceFindings.find(
+        (f) => `finding:${f.id}` === node.id || `finding:${f.type.toLowerCase()}::${f.value.trim().toLowerCase()}` === node.id,
+      );
       if (!match) return null;
       const candidates = [match.url, match.value];
       for (const raw of candidates) {
@@ -424,7 +529,7 @@ export default function App() {
       }
       return null;
     },
-    [active],
+    [active, activeDossier],
   );
 
   const filteredFindings = useMemo(() => {
@@ -446,7 +551,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100">
-      <header className="border-b border-slate-800/90 bg-[#0b0f17]">
+      <header className="no-print border-b border-slate-800/90 bg-[#0b0f17]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
           <button
             type="button"
@@ -509,7 +614,16 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!active}
+              onClick={handlePrintPdf}
+              className="px-3 py-2 text-xs font-medium border border-slate-700 hover:border-emerald-500 disabled:border-slate-800 disabled:text-slate-600 text-slate-200 hover:text-emerald-300 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              Print / PDF
+            </button>
             <button
               type="button"
               disabled={!active || exporting}
@@ -523,7 +637,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-6 py-10 space-y-8">
+      <main className="no-print max-w-6xl mx-auto px-6 py-10 space-y-8">
         {nav === 'scanner' && (
           <>
             <section className="space-y-4">
@@ -532,7 +646,7 @@ export default function App() {
                   Public OSINT lookup
                 </h1>
                 <p className="text-sm text-slate-400 max-w-3xl">
-                  Enter a domain, email, username, or phone number to gather public profiles, images, and connected OSINT, then click any card to dig deeper.
+                  Enter a domain, public IP, email, username, or phone number to correlate public infrastructure, breaches, images, and linked targets in a unified case dossier.
                 </p>
               </div>
 
@@ -543,10 +657,10 @@ export default function App() {
                       <Search className="h-4 w-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="text"
-                        aria-label="Domain, email, username, or phone"
+                        aria-label="Domain, IP, email, username, or phone"
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
-                        placeholder="example.com, you@example.com, handle, or +14155552671"
+                        placeholder="example.com, 8.8.8.8, you@example.com, handle, or +14155552671"
                         autoFocus
                         className="w-full h-11 pl-10 pr-4 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm font-mono text-slate-100 placeholder:text-slate-500"
                       />
@@ -560,6 +674,7 @@ export default function App() {
                     >
                       <option value="auto">Auto-detect</option>
                       <option value="domain">Domain</option>
+                      <option value="ip">Public IP</option>
                       <option value="email">Email</option>
                       <option value="username">Username</option>
                       <option value="phone">Phone</option>
@@ -649,7 +764,7 @@ export default function App() {
                           {TYPE_DESCRIPTIONS[detected.type]}
                         </span>
                       ) : (
-                        <span>Auto-detects domains, emails, usernames, and phone numbers. No login required.</span>
+                        <span>Auto-detects domains, public IPs, emails, usernames, and phone numbers. No login required.</span>
                       )}
                     </div>
                     <div className="text-[11px] font-mono text-slate-500">
@@ -663,16 +778,16 @@ export default function App() {
                           onClick={() => setNav('ai')}
                           className="text-left text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer"
                         >
-                          Configure OpenAI-compatible API in AI tab to enable autonomous AI Scan ({aiTools.length || 24} tools ready)
+                          Configure OpenAI-compatible API in AI tab to enable autonomous AI Scan ({aiTools.length || 28} tools ready)
                         </button>
                       )}
                     </div>
                   </div>
 
                   {!bulkMode && (
-                    <div className="flex items-center gap-3 shrink-0">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span className="text-slate-500">Try:</span>
-                      {['example.com', 'octocat', 'info@example.com'].map((sample) => (
+                      {['example.com', '8.8.8.8', 'octocat', 'info@example.com'].map((sample) => (
                         <button
                           key={sample}
                           type="button"
@@ -859,11 +974,14 @@ export default function App() {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <div className="flex items-center p-0.5 bg-slate-900 border border-slate-800">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex flex-wrap items-center p-0.5 bg-slate-900 border border-slate-800">
                       {(
                         [
                           ['overview', 'Overview'],
+                          ...(activeDossier
+                            ? ([['dossier', `Dossier (${activeDossier.report.targetsCount})`]] as const)
+                            : []),
                           ...(active.scan.inputType === 'domain' || active.scan.inputType === 'username'
                             ? ([
                                 [
@@ -877,7 +995,7 @@ export default function App() {
                               ] as const)
                             : []),
                           ['findings', `All findings (${active.report.findingsCount})`],
-                          ['graph', 'Graph'],
+                          ['graph', activeDossier && activeDossier.scans.length > 1 ? `Graph (${activeDossier.report.targetsCount} targets)` : 'Graph'],
                           ...(active.ai ? ([['trace', `Tool trace (${active.ai.toolTrace.length})`]] as const) : []),
                         ] as ReadonlyArray<readonly [ResultTab, string]>
                       ).map(([id, label]) => (
@@ -910,7 +1028,12 @@ export default function App() {
                       type="button"
                       disabled={scanning}
                       onClick={() =>
-                        executeScan(active.scan.inputValue, active.scan.inputType, active.scan.mode)
+                        executeScan(
+                          active.scan.inputValue,
+                          active.scan.inputType,
+                          active.scan.mode,
+                          activeDossier?.caseRecord.id ?? active.scan.caseId,
+                        )
                       }
                       className="px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
@@ -934,11 +1057,39 @@ export default function App() {
                   </div>
                 )}
 
+                {resultTab === 'dossier' && activeDossier && (
+                  <CaseDossierView
+                    dossier={activeDossier}
+                    activeScanId={active.scan.id}
+                    exporting={exporting}
+                    onSelectScan={(scanId) => handleOpenScan(scanId, 'overview')}
+                    onPivot={(target, type, mode) =>
+                      executeScan(target, type, mode, activeDossier.caseRecord.id)
+                    }
+                    getPivotTarget={getPivotTarget}
+                    onExportMarkdown={handleExportMarkdown}
+                    onExportJson={handleExportJson}
+                    onExportHtml={handleExportHtml}
+                    onPrintPdf={handlePrintPdf}
+                  />
+                )}
+
                 {resultTab === 'graph' && (
                   <ScanGraphView
-                    graph={active.graph}
+                    graph={
+                      activeDossier && activeDossier.scans.length > 1
+                        ? activeDossier.graph
+                        : active.graph
+                    }
                     getPivotTarget={getPivotTarget}
-                    onPivot={(target, mode) => executeScan(target, undefined, mode)}
+                    onPivot={(target, mode) =>
+                      executeScan(
+                        target,
+                        undefined,
+                        mode,
+                        activeDossier?.caseRecord.id ?? active.scan.caseId,
+                      )
+                    }
                   />
                 )}
 
@@ -952,7 +1103,14 @@ export default function App() {
                     scanInputValue={active.scan.inputValue}
                     scanInputType={active.scan.inputType}
                     aiConfigured={Boolean(aiConfig?.configured)}
-                    onPivot={(target, type, mode) => executeScan(target, type, mode)}
+                    onPivot={(target, type, mode) =>
+                      executeScan(
+                        target,
+                        type,
+                        mode,
+                        activeDossier?.caseRecord.id ?? active.scan.caseId,
+                      )
+                    }
                   />
                 )}
 
@@ -963,7 +1121,14 @@ export default function App() {
                       initialTarget={active.scan.inputValue}
                       initialType={active.scan.inputType}
                       scanFindings={active.report.findings}
-                      onPivot={(target, type, mode) => executeScan(target, type, mode)}
+                      onPivot={(target, type, mode) =>
+                        executeScan(
+                          target,
+                          type,
+                          mode,
+                          activeDossier?.caseRecord.id ?? active.scan.caseId,
+                        )
+                      }
                     />
                   )}
 
@@ -1144,9 +1309,13 @@ export default function App() {
                 </div>
                 <ScanHistoryView
                   scans={history.slice(0, 5)}
+                  cases={cases.slice(0, 5)}
                   activeScanId={null}
+                  activeCaseId={activeDossier?.caseRecord.id ?? null}
                   onOpen={handleOpenScan}
                   onDelete={handleDeleteScan}
+                  onOpenCase={handleOpenCase}
+                  onDeleteCase={handleDeleteCase}
                   onStartNew={() => setNav('scanner')}
                 />
               </section>
@@ -1157,7 +1326,9 @@ export default function App() {
         {nav === 'wayback' && (
           <WaybackPanel
             mode="standalone"
-            onPivot={(target, type, mode) => executeScan(target, type, mode)}
+            onPivot={(target, type, mode) =>
+              executeScan(target, type, mode, activeDossier?.caseRecord.id ?? null)
+            }
           />
         )}
 
@@ -1175,7 +1346,7 @@ export default function App() {
         {nav === 'history' && (
           <section className="space-y-5">
             <div className="space-y-1">
-              <h1 className="text-2xl font-semibold tracking-tight text-slate-100">Scan history</h1>
+              <h1 className="text-2xl font-semibold tracking-tight text-slate-100">Scan history &amp; case dossiers</h1>
               <p className="text-sm text-slate-400">
                 {storageBackend === 'postgres' ? (
                   <>Stored in PostgreSQL (<span className="font-mono text-xs text-slate-300">DATABASE_URL</span>).</>
@@ -1188,14 +1359,129 @@ export default function App() {
             </div>
             <ScanHistoryView
               scans={history}
+              cases={cases}
               activeScanId={active?.scan.id ?? null}
+              activeCaseId={activeDossier?.caseRecord.id ?? null}
               onOpen={handleOpenScan}
               onDelete={handleDeleteScan}
+              onOpenCase={handleOpenCase}
+              onDeleteCase={handleDeleteCase}
               onStartNew={() => setNav('scanner')}
             />
           </section>
         )}
       </main>
+
+      {active && (
+        <article className="print-only max-w-4xl mx-auto p-6 text-slate-900 bg-white space-y-5 text-xs">
+          <header className="border-b-2 border-slate-900 pb-3">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-slate-600">
+              Exposure Audit — Passive OSINT Case Dossier
+            </div>
+            <h1 className="text-xl font-bold font-mono mt-1">
+              {activeDossier ? activeDossier.caseRecord.title : active.scan.inputValue}
+            </h1>
+            <p className="text-[11px] text-slate-600 mt-1">
+              Root target: <span className="font-mono">{activeDossier?.caseRecord.rootTarget ?? active.scan.inputValue}</span> · Generated:{' '}
+              {new Date().toISOString()}
+            </p>
+          </header>
+
+          <section className="grid grid-cols-5 gap-2">
+            <div className="border border-slate-300 p-2">
+              <div className="text-[10px] text-slate-500">Targets</div>
+              <div className="text-base font-bold">{activeDossier?.report.targetsCount ?? 1}</div>
+            </div>
+            <div className="border border-slate-300 p-2">
+              <div className="text-[10px] text-slate-500">Critical</div>
+              <div className="text-base font-bold text-rose-700">
+                {(activeDossier?.report.counts ?? active.report.counts).critical}
+              </div>
+            </div>
+            <div className="border border-slate-300 p-2">
+              <div className="text-[10px] text-slate-500">High</div>
+              <div className="text-base font-bold text-orange-700">
+                {(activeDossier?.report.counts ?? active.report.counts).high}
+              </div>
+            </div>
+            <div className="border border-slate-300 p-2">
+              <div className="text-[10px] text-slate-500">Medium</div>
+              <div className="text-base font-bold text-amber-700">
+                {(activeDossier?.report.counts ?? active.report.counts).medium}
+              </div>
+            </div>
+            <div className="border border-slate-300 p-2">
+              <div className="text-[10px] text-slate-500">Total findings</div>
+              <div className="text-base font-bold">
+                {(activeDossier?.report ?? active.report).findingsCount}
+              </div>
+            </div>
+          </section>
+
+          {activeDossier && activeDossier.report.targets.length > 0 && (
+            <section className="print-avoid-break space-y-1.5">
+              <h2 className="text-sm font-semibold border-b border-slate-300 pb-1">
+                Linked Targets ({activeDossier.report.targetsCount})
+              </h2>
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="bg-slate-100">
+                    <th className="border border-slate-300 px-2 py-1">Target</th>
+                    <th className="border border-slate-300 px-2 py-1">Type</th>
+                    <th className="border border-slate-300 px-2 py-1">Scans</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeDossier.report.targets.map((t) => (
+                    <tr key={`${t.inputType}:${t.inputValue}`}>
+                      <td className="border border-slate-300 px-2 py-1 font-mono">{t.inputValue}</td>
+                      <td className="border border-slate-300 px-2 py-1 font-mono">{t.inputType}</td>
+                      <td className="border border-slate-300 px-2 py-1">{t.scanCount}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
+
+          {(activeDossier?.aiRuns.length ? activeDossier.aiRuns : active.ai ? [active.ai] : []).map((aiRun) => (
+            <section key={aiRun.scanId} className="print-avoid-break border border-slate-300 bg-slate-50 p-3 space-y-1">
+              <div className="font-semibold">AI Summary ({aiRun.model})</div>
+              <p className="whitespace-pre-wrap leading-relaxed">{aiRun.summary}</p>
+            </section>
+          ))}
+
+          <section className="space-y-1.5">
+            <h2 className="text-sm font-semibold border-b border-slate-300 pb-1">
+              Unified Findings ({(activeDossier?.report ?? active.report).findingsCount})
+            </h2>
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr className="bg-slate-100">
+                  <th className="border border-slate-300 px-2 py-1">#</th>
+                  <th className="border border-slate-300 px-2 py-1">Severity</th>
+                  <th className="border border-slate-300 px-2 py-1">Target</th>
+                  <th className="border border-slate-300 px-2 py-1">Signal</th>
+                  <th className="border border-slate-300 px-2 py-1">Value</th>
+                  <th className="border border-slate-300 px-2 py-1">Context / Remediation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(activeDossier?.report ?? active.report).findings.map((f) => (
+                  <tr key={f.id} className="print-avoid-break">
+                    <td className="border border-slate-300 px-2 py-1">{f.rank}</td>
+                    <td className="border border-slate-300 px-2 py-1 font-mono uppercase">{f.severity}</td>
+                    <td className="border border-slate-300 px-2 py-1 font-mono">{f.inputValue}</td>
+                    <td className="border border-slate-300 px-2 py-1 font-mono">{f.type}</td>
+                    <td className="border border-slate-300 px-2 py-1 font-mono break-all">{f.value}</td>
+                    <td className="border border-slate-300 px-2 py-1">{f.fixStep}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        </article>
+      )}
     </div>
   );
 }

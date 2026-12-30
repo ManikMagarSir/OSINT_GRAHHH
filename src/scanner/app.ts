@@ -12,7 +12,16 @@ import {
 import { runInstantAudit } from './emailAndUsername';
 import { inspectOsintEntity, type OsintInspectRequest, type OsintInspectResult } from './osintInspect';
 import { OSINT_TOOLS_METADATA } from './osintTools';
-import { buildScanGraph, buildScanReport, renderScanMarkdown } from './scanReport';
+import {
+  buildCaseGraph,
+  buildCaseReport,
+  buildScanGraph,
+  buildScanReport,
+  renderCaseHtmlDossier,
+  renderCaseMarkdown,
+  renderScanHtmlDossier,
+  renderScanMarkdown,
+} from './scanReport';
 import type { AiConfigRecord, InstantFindingCandidate, ScanStore } from './store';
 import type { FindingStatus } from './types';
 import { discoverWaybackArchive, type WaybackDiscoveryResult } from './waybackDiscovery';
@@ -55,6 +64,44 @@ function serializeMaskedConfig(config: AiConfigRecord | null) {
     allowLocalBaseUrl: allowLocalAiBaseUrl(),
     updatedAt: config?.updatedAt ?? null,
     toolCount: OSINT_TOOLS_METADATA.length,
+  };
+}
+
+function parseForcedType(raw: unknown): ScanInputType | undefined {
+  if (raw === 'domain' || raw === 'email' || raw === 'username' || raw === 'phone' || raw === 'ip') {
+    return raw;
+  }
+  return undefined;
+}
+
+async function resolveOrCreateCaseId(
+  store: ScanStore,
+  rawCaseId: unknown,
+  detected: { type: ScanInputType; value: string },
+  startedAt: Date,
+): Promise<string> {
+  if (typeof rawCaseId === 'string') {
+    const trimmed = rawCaseId.trim();
+    if (UUID_REGEX.test(trimmed)) {
+      const existing = await store.getCase(trimmed);
+      if (existing) return existing.caseRecord.id;
+    }
+  }
+  const created = await store.createCase(detected.value, detected.value, detected.type, startedAt);
+  return created.id;
+}
+
+async function loadCaseDossierPayload(store: ScanStore, caseId: string, now: Date) {
+  const loaded = await store.getCase(caseId);
+  if (!loaded) return null;
+  const report = buildCaseReport(loaded.caseRecord, loaded.scans, loaded.findings, loaded.aiRuns, now);
+  const graph = buildCaseGraph(loaded.caseRecord, loaded.scans, loaded.findings);
+  return {
+    caseRecord: loaded.caseRecord,
+    scans: loaded.scans,
+    report,
+    graph,
+    aiRuns: loaded.aiRuns,
   };
 }
 
@@ -173,14 +220,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
 
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
-    const forcedTypeRaw = req.body?.type;
-    const forcedType: ScanInputType | undefined =
-      forcedTypeRaw === 'domain' ||
-      forcedTypeRaw === 'email' ||
-      forcedTypeRaw === 'username' ||
-      forcedTypeRaw === 'phone'
-        ? forcedTypeRaw
-        : undefined;
+    const forcedType = parseForcedType(req.body?.type);
 
     let detected: { type: ScanInputType; value: string };
     try {
@@ -191,7 +231,8 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
 
     const startedAt = now();
-    const scan = await store.createScan(detected.type, detected.value, startedAt, 'ai');
+    const caseId = await resolveOrCreateCaseId(store, req.body?.caseId, detected, startedAt);
+    const scan = await store.createScan(detected.type, detected.value, startedAt, 'ai', caseId);
 
     try {
       const agentResult = await aiRunner({
@@ -220,7 +261,8 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       );
       const report = buildScanReport(result.scan, result.findings, finishedAt);
       const graph = buildScanGraph(result.scan, result.findings);
-      res.status(200).json({ scan: result.scan, report, graph, ai: aiRun });
+      const caseDossier = await loadCaseDossierPayload(store, caseId, finishedAt);
+      res.status(200).json({ scan: result.scan, report, graph, ai: aiRun, caseDossier });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI scan failed.';
       await store.failScan(scan.id, message, now());
@@ -239,14 +281,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
 
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
-    const forcedTypeRaw = req.body?.type;
-    const forcedType: ScanInputType | undefined =
-      forcedTypeRaw === 'domain' ||
-      forcedTypeRaw === 'email' ||
-      forcedTypeRaw === 'username' ||
-      forcedTypeRaw === 'phone'
-        ? forcedTypeRaw
-        : undefined;
+    const forcedType = parseForcedType(req.body?.type);
 
     let detected: { type: ScanInputType; value: string };
     try {
@@ -277,9 +312,11 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     };
 
     const startedAt = now();
-    const scan = await store.createScan(detected.type, detected.value, startedAt, 'ai');
+    const caseId = await resolveOrCreateCaseId(store, req.body?.caseId, detected, startedAt);
+    const scan = await store.createScan(detected.type, detected.value, startedAt, 'ai', caseId);
     emit('start', {
       scanId: scan.id,
+      caseId,
       inputType: detected.type,
       inputValue: detected.value,
       model: config.model,
@@ -317,7 +354,8 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       );
       const report = buildScanReport(result.scan, result.findings, finishedAt);
       const graph = buildScanGraph(result.scan, result.findings);
-      emit('done', { scan: result.scan, report, graph, ai: aiRun });
+      const caseDossier = await loadCaseDossierPayload(store, caseId, finishedAt);
+      emit('done', { scan: result.scan, report, graph, ai: aiRun, caseDossier });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI scan failed.';
       await store.failScan(scan.id, message, now());
@@ -332,14 +370,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
   // Instant built-in passive scan — no login, no target registration, no verification gate.
   app.post('/api/scan', async (req: Request, res: Response) => {
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
-    const forcedTypeRaw = req.body?.type;
-    const forcedType: ScanInputType | undefined =
-      forcedTypeRaw === 'domain' ||
-      forcedTypeRaw === 'email' ||
-      forcedTypeRaw === 'username' ||
-      forcedTypeRaw === 'phone'
-        ? forcedTypeRaw
-        : undefined;
+    const forcedType = parseForcedType(req.body?.type);
 
     let detected: { type: ScanInputType; value: string };
     try {
@@ -350,7 +381,8 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     }
 
     const startedAt = now();
-    const scan = await store.createScan(detected.type, detected.value, startedAt, 'passive');
+    const caseId = await resolveOrCreateCaseId(store, req.body?.caseId, detected, startedAt);
+    const scan = await store.createScan(detected.type, detected.value, startedAt, 'passive', caseId);
 
     try {
       const candidates = await auditor(detected.type, detected.value);
@@ -358,7 +390,8 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       const result = await store.completeScan(scan.id, detected.type, detected.value, candidates, finishedAt);
       const report = buildScanReport(result.scan, result.findings, finishedAt);
       const graph = buildScanGraph(result.scan, result.findings);
-      res.status(200).json({ scan: result.scan, report, graph, ai: null });
+      const caseDossier = await loadCaseDossierPayload(store, caseId, finishedAt);
+      res.status(200).json({ scan: result.scan, report, graph, ai: null, caseDossier });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Scan failed.';
       await store.failScan(scan.id, message, now());
@@ -390,11 +423,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
   // Targeted passive deep-dive when a user clicks a discovered profile/image/domain/Wayback card.
   app.post('/api/osint/inspect', async (req: Request, res: Response) => {
     const platform = typeof req.body?.platform === 'string' ? req.body.platform.trim().slice(0, 64) : null;
-    const rawType = req.body?.inputType;
-    const inputType: ScanInputType | null =
-      rawType === 'domain' || rawType === 'email' || rawType === 'username' || rawType === 'phone'
-        ? rawType
-        : null;
+    const inputType = parseForcedType(req.body?.inputType) ?? null;
     const value = typeof req.body?.value === 'string' ? req.body.value.trim().slice(0, 500) : null;
     const url = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 1000) : null;
 
@@ -410,6 +439,93 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       const message = err instanceof Error ? err.message : 'Inspect failed.';
       res.status(500).json({ error: message });
     }
+  });
+
+  app.get('/api/cases', async (req: Request, res: Response) => {
+    const limitRaw = Number.parseInt(String(req.query.limit ?? '50'), 10);
+    const limit = Number.isInteger(limitRaw) ? Math.min(Math.max(limitRaw, 1), 200) : 50;
+    res.status(200).json({ cases: await store.listCases(limit) });
+  });
+
+  app.post('/api/cases', async (req: Request, res: Response) => {
+    const rawTarget = typeof req.body?.rootTarget === 'string' ? req.body.rootTarget : '';
+    const forcedType = parseForcedType(req.body?.rootType);
+    let detected: { type: ScanInputType; value: string };
+    try {
+      detected = detectScanInput(rawTarget, forcedType);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid root target.' });
+      return;
+    }
+    const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+    const caseRecord = await store.createCase(rawTitle || detected.value, detected.value, detected.type, now());
+    res.status(201).json({ caseRecord });
+  });
+
+  app.get('/api/cases/:id', async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '');
+    if (!UUID_REGEX.test(id)) {
+      res.status(400).json({ error: 'Invalid case ID.' });
+      return;
+    }
+    const payload = await loadCaseDossierPayload(store, id, now());
+    if (!payload) {
+      res.status(404).json({ error: 'Case dossier not found.' });
+      return;
+    }
+    res.status(200).json(payload);
+  });
+
+  app.get('/api/cases/:id/report', async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '');
+    if (!UUID_REGEX.test(id)) {
+      res.status(400).json({ error: 'Invalid case ID.' });
+      return;
+    }
+    const payload = await loadCaseDossierPayload(store, id, now());
+    if (!payload) {
+      res.status(404).json({ error: 'Case dossier not found.' });
+      return;
+    }
+    const format = String(req.query.format ?? '').toLowerCase();
+    const download = String(req.query.download ?? '') === '1';
+    const safeName = payload.caseRecord.rootTarget.replaceAll(/[^a-z0-9._-]/gi, '_');
+
+    if (format === 'markdown') {
+      const md = renderCaseMarkdown(payload.report);
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="dossier-${safeName}.md"`);
+      res.status(200).send(md);
+      return;
+    }
+    if (format === 'html') {
+      const html = renderCaseHtmlDossier(payload.report);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="dossier-${safeName}.html"`);
+      }
+      res.status(200).send(html);
+      return;
+    }
+    if (format === 'json' && download) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="dossier-${safeName}.json"`);
+    }
+    res.status(200).json({ ...payload.report, graph: payload.graph });
+  });
+
+  app.delete('/api/cases/:id', async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '');
+    if (!UUID_REGEX.test(id)) {
+      res.status(400).json({ error: 'Invalid case ID.' });
+      return;
+    }
+    const deleted = await store.deleteCase(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Case dossier not found.' });
+      return;
+    }
+    res.status(204).end();
   });
 
   app.get('/api/scans', async (req: Request, res: Response) => {
@@ -429,10 +545,14 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       res.status(404).json({ error: 'Scan not found.' });
       return;
     }
-    const report = buildScanReport(found.scan, found.findings, now());
+    const currentNow = now();
+    const report = buildScanReport(found.scan, found.findings, currentNow);
     const graph = buildScanGraph(found.scan, found.findings);
     const ai = await store.getScanAiRun(id);
-    res.status(200).json({ scan: found.scan, report, graph, ai });
+    const caseDossier = found.scan.caseId
+      ? await loadCaseDossierPayload(store, found.scan.caseId, currentNow)
+      : null;
+    res.status(200).json({ scan: found.scan, report, graph, ai, caseDossier });
   });
 
   app.get('/api/scans/:id/report', async (req: Request, res: Response) => {
@@ -450,6 +570,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
     const graph = buildScanGraph(found.scan, found.findings);
     const ai = await store.getScanAiRun(id);
     const format = String(req.query.format ?? '').toLowerCase();
+    const download = String(req.query.download ?? '') === '1';
     const safeName = found.scan.inputValue.replaceAll(/[^a-z0-9._-]/gi, '_');
     if (format === 'markdown') {
       const md = renderScanMarkdown(report, ai);
@@ -458,7 +579,16 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       res.status(200).send(md);
       return;
     }
-    if (format === 'json' && String(req.query.download ?? '') === '1') {
+    if (format === 'html') {
+      const html = renderScanHtmlDossier(report, ai);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="exposure-${safeName}.html"`);
+      }
+      res.status(200).send(html);
+      return;
+    }
+    if (format === 'json' && download) {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="exposure-${safeName}.json"`);
     }

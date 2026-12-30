@@ -1,4 +1,4 @@
-export type ScanInputType = 'domain' | 'email' | 'username' | 'phone';
+export type ScanInputType = 'domain' | 'email' | 'username' | 'phone' | 'ip';
 
 export interface DetectedInput {
   type: ScanInputType;
@@ -9,11 +9,50 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const DOMAIN_LABEL_REGEX = /^(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
 const IPV4_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const IPV6_REGEX = /^[0-9a-f:]{2,45}$/i;
+
+export function isValidIpv4(value: string): boolean {
+  const m = value.match(IPV4_REGEX);
+  if (!m) return false;
+  return m.slice(1).every((n) => {
+    const num = Number.parseInt(n, 10);
+    return num >= 0 && num <= 255 && String(num) === n;
+  });
+}
+
+export function isValidIpv6(value: string): boolean {
+  const normalized = value.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!normalized.includes(':') || !IPV6_REGEX.test(normalized)) return false;
+  const parts = normalized.split('::');
+  if (parts.length > 2) return false;
+  const groups = normalized.split(':').filter((g) => g.length > 0);
+  if (parts.length === 1 && groups.length !== 8) return false;
+  if (parts.length === 2 && groups.length > 7) return false;
+  return groups.every((g) => /^[0-9a-f]{1,4}$/.test(g));
+}
+
+export function isIpLiteral(value: string): boolean {
+  const lower = value.toLowerCase().replace(/^\[|\]$/g, '');
+  return isValidIpv4(lower) || isValidIpv6(lower);
+}
 
 export function isPrivateIpLiteral(value: string): boolean {
   const lower = value.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === 'localhost' || lower.endsWith('.localhost') || lower === '::1') return true;
-  if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower === '::1' ||
+    lower === '::' ||
+    lower === '0.0.0.0'
+  ) {
+    return true;
+  }
+  if (lower.startsWith('::ffff:')) {
+    return isPrivateIpLiteral(lower.slice('::ffff:'.length));
+  }
+  if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('ff')) {
+    return true;
+  }
   const ipv4 = lower.match(IPV4_REGEX);
   if (!ipv4) return false;
   const octets = ipv4.slice(1).map((n) => Number.parseInt(n, 10));
@@ -23,9 +62,11 @@ export function isPrivateIpLiteral(value: string): boolean {
     a === 0 ||
     a === 10 ||
     a === 127 ||
+    a >= 224 ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
     (a === 100 && b >= 64 && b <= 127)
   );
 }
@@ -62,7 +103,7 @@ function extractHostIfUrl(raw: string): string | null {
   if (!/^https?:\/\//i.test(raw)) return null;
   try {
     const parsed = new URL(raw);
-    return parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   } catch {
     return null;
   }
@@ -71,13 +112,24 @@ function extractHostIfUrl(raw: string): string | null {
 export function detectScanInput(rawInput: string, forcedType?: ScanInputType): DetectedInput {
   const trimmed = rawInput.trim();
   if (!trimmed) {
-    throw new Error('Enter a domain, email, username, or phone number.');
+    throw new Error('Enter a domain, IP address, email, username, or phone number.');
   }
   if (trimmed.length > 254) {
     throw new Error('Input is too long.');
   }
 
   const fromUrl = extractHostIfUrl(trimmed);
+
+  if (forcedType === 'ip') {
+    const candidate = (fromUrl ?? trimmed).toLowerCase().replace(/^\[|\]$/g, '');
+    if (!isIpLiteral(candidate)) {
+      throw new Error('Enter a valid public IPv4 or IPv6 address (for example, 8.8.8.8).');
+    }
+    if (isPrivateIpLiteral(candidate)) {
+      throw new Error('Private, loopback, or reserved IP addresses cannot be scanned.');
+    }
+    return { type: 'ip', value: candidate };
+  }
 
   // Forced type path (user manually clicked type override).
   if (forcedType === 'email') {
@@ -96,6 +148,9 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     const candidate = (fromUrl ?? trimmed).toLowerCase().replace(/\.+$/, '');
     if (isPrivateIpLiteral(candidate)) {
       throw new Error('Private, loopback, or local addresses cannot be scanned.');
+    }
+    if (isIpLiteral(candidate)) {
+      throw new Error('IP addresses should be scanned using Public IP mode or Auto-detect.');
     }
     if (!DOMAIN_LABEL_REGEX.test(candidate)) {
       throw new Error('Enter a valid domain like example.com.');
@@ -119,7 +174,7 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     return { type: 'username', value: handle };
   }
 
-  // Auto-detect order: email -> URL/domain -> phone -> username.
+  // Auto-detect order: email -> URL/IP/domain -> bare IP -> bare domain -> phone -> username.
   if (trimmed.includes('@') && !trimmed.startsWith('@') && EMAIL_REGEX.test(trimmed.toLowerCase())) {
     const email = trimmed.toLowerCase();
     const domain = email.split('@')[1];
@@ -133,12 +188,22 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
     if (isPrivateIpLiteral(fromUrl)) {
       throw new Error('Private, loopback, or local addresses cannot be scanned.');
     }
+    if (isIpLiteral(fromUrl)) {
+      return { type: 'ip', value: fromUrl };
+    }
     if (DOMAIN_LABEL_REGEX.test(fromUrl)) {
       return { type: 'domain', value: fromUrl };
     }
   }
 
-  const lower = trimmed.toLowerCase().replace(/\.+$/, '');
+  const lower = trimmed.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (isIpLiteral(lower)) {
+    if (isPrivateIpLiteral(lower)) {
+      throw new Error('Private, loopback, or reserved IP addresses cannot be scanned.');
+    }
+    return { type: 'ip', value: lower };
+  }
+
   if (!trimmed.startsWith('@') && lower.includes('.') && !lower.includes(' ')) {
     if (isPrivateIpLiteral(lower)) {
       throw new Error('Private, loopback, or local addresses cannot be scanned.');
@@ -162,7 +227,7 @@ export function detectScanInput(rawInput: string, forcedType?: ScanInputType): D
   }
 
   throw new Error(
-    'Could not recognize input. Enter a domain (example.com), email, username, or phone (+14155552671).',
+    'Could not recognize input. Enter a domain (example.com), IP (8.8.8.8), email, username, or phone (+14155552671).',
   );
 }
 

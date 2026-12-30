@@ -7,8 +7,23 @@ export interface ScanSummary {
   resolvedCount: number;
 }
 
+export interface CaseRecord {
+  id: string;
+  title: string;
+  rootTarget: string;
+  rootType: ScanInputType;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CaseListItem extends CaseRecord {
+  scanCount: number;
+  targetCount: number;
+}
+
 export interface ScanRecord {
   id: string;
+  caseId: string | null;
   inputValue: string;
   inputType: ScanInputType;
   mode: 'passive' | 'ai';
@@ -43,7 +58,7 @@ export interface FindingMetadata {
 
 export interface OsintInspectResult {
   ok: boolean;
-  kind: 'github' | 'profile' | 'email' | 'domain' | 'phone' | 'wayback' | 'url';
+  kind: 'github' | 'profile' | 'email' | 'domain' | 'phone' | 'wayback' | 'url' | 'ip';
   title: string;
   subtitle: string | null;
   imageUrl: string | null;
@@ -149,11 +164,39 @@ export interface ScanAiRun {
   createdAt: string;
 }
 
+export interface CaseReport {
+  caseRecord: CaseRecord;
+  generatedAt: string;
+  scansCount: number;
+  targetsCount: number;
+  findingsCount: number;
+  counts: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    info: number;
+  };
+  scans: ScanRecord[];
+  targets: Array<{ inputValue: string; inputType: ScanInputType; scanCount: number; latestScanId: string }>;
+  findings: RankedScanFinding[];
+  aiRuns: ScanAiRun[];
+}
+
+export interface CaseDossierPayload {
+  caseRecord: CaseRecord;
+  scans: ScanRecord[];
+  report: CaseReport;
+  graph: ScanGraph;
+  aiRuns: ScanAiRun[];
+}
+
 export interface ScanPayload {
   scan: ScanRecord;
   report: ScanReport;
   graph: ScanGraph;
   ai: ScanAiRun | null;
+  caseDossier?: CaseDossierPayload | null;
 }
 
 export interface AiConfigView {
@@ -237,26 +280,27 @@ export interface AiStreamCallbacks {
 }
 
 export const scanApi = {
-  runScan: (input: string, type?: ScanInputType) =>
+  runScan: (input: string, type?: ScanInputType, caseId?: string | null) =>
     request<ScanPayload>('/api/scan', {
       method: 'POST',
-      body: type ? { input, type } : { input },
+      body: { input, ...(type ? { type } : {}), ...(caseId ? { caseId } : {}) },
     }),
-  runAiScan: (input: string, type?: ScanInputType) =>
+  runAiScan: (input: string, type?: ScanInputType, caseId?: string | null) =>
     request<ScanPayload>('/api/ai/scan', {
       method: 'POST',
-      body: type ? { input, type } : { input },
+      body: { input, ...(type ? { type } : {}), ...(caseId ? { caseId } : {}) },
     }),
   runAiScanStream: async (
     input: string,
     type: ScanInputType | undefined,
     callbacks: AiStreamCallbacks,
     signal?: AbortSignal,
+    caseId?: string | null,
   ): Promise<ScanPayload> => {
     const res = await fetch('/api/ai/scan/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(type ? { input, type } : { input }),
+      body: JSON.stringify({ input, ...(type ? { type } : {}), ...(caseId ? { caseId } : {}) }),
       signal,
     });
     if (!res.ok) {
@@ -331,6 +375,9 @@ export const scanApi = {
   listScans: (limit = 50) => request<{ scans: ScanRecord[] }>(`/api/scans?limit=${limit}`),
   getScan: (id: string) => request<ScanPayload>(`/api/scans/${encodeURIComponent(id)}`),
   deleteScan: (id: string) => request<void>(`/api/scans/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listCases: (limit = 50) => request<{ cases: CaseListItem[] }>(`/api/cases?limit=${limit}`),
+  getCase: (id: string) => request<CaseDossierPayload>(`/api/cases/${encodeURIComponent(id)}`),
+  deleteCase: (id: string) => request<void>(`/api/cases/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   triageFinding: (id: string, status: 'open' | 'accepted' | 'fixed', riskNote: string | null) =>
     request<{ finding: RankedScanFinding }>(`/api/findings/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -347,6 +394,34 @@ export const scanApi = {
     const res = await fetch(`/api/scans/${encodeURIComponent(id)}/report?format=json&download=1`);
     if (!res.ok) {
       throw new Error(`JSON export failed (${res.status}).`);
+    }
+    return res.text();
+  },
+  getHtmlReport: async (id: string): Promise<string> => {
+    const res = await fetch(`/api/scans/${encodeURIComponent(id)}/report?format=html&download=1`);
+    if (!res.ok) {
+      throw new Error(`HTML dossier export failed (${res.status}).`);
+    }
+    return res.text();
+  },
+  getCaseMarkdownReport: async (caseId: string): Promise<string> => {
+    const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/report?format=markdown`);
+    if (!res.ok) {
+      throw new Error(`Dossier Markdown export failed (${res.status}).`);
+    }
+    return res.text();
+  },
+  getCaseJsonReport: async (caseId: string): Promise<string> => {
+    const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/report?format=json&download=1`);
+    if (!res.ok) {
+      throw new Error(`Dossier JSON export failed (${res.status}).`);
+    }
+    return res.text();
+  },
+  getCaseHtmlReport: async (caseId: string): Promise<string> => {
+    const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/report?format=html&download=1`);
+    if (!res.ok) {
+      throw new Error(`Dossier HTML export failed (${res.status}).`);
     }
     return res.text();
   },

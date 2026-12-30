@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { ScanInputType } from '../shared/detect';
-import { tryDetectScanInput } from '../shared/detect';
+import { isIpLiteral, tryDetectScanInput } from '../shared/detect';
 import {
   extractGravatarProfile,
   extractHtmlMediaMeta,
@@ -26,7 +26,7 @@ export interface OsintInspectPivot {
 
 export interface OsintInspectResult {
   ok: boolean;
-  kind: 'github' | 'profile' | 'email' | 'domain' | 'phone' | 'wayback' | 'url';
+  kind: 'github' | 'profile' | 'email' | 'domain' | 'phone' | 'ip' | 'wayback' | 'url';
   title: string;
   subtitle: string | null;
   imageUrl: string | null;
@@ -291,6 +291,58 @@ export async function inspectOsintEntity(
         mentions.length > 0
           ? [{ label: 'Public Web Mentions', items: mentions.map((m) => `${m.title} — ${m.url}`) }]
           : [],
+      pivots,
+    };
+  }
+
+  // 0b) Public IP deep dive — PTR + RDAP + Geo/ASN + Shodan InternetDB + port 443 TLS SANs.
+  const maybeIp = rawValue && isIpLiteral(rawValue.trim()) ? tryDetectScanInput(rawValue.trim(), 'ip') : null;
+  if (req.inputType === 'ip' && maybeIp) {
+    const ipRes = await executeOsintTool('ip_osint_lookup', { ip: maybeIp.value }, noopCtx);
+    const rdap = (ipRes.data.rdap ?? {}) as Record<string, unknown>;
+    const geo = (ipRes.data.geo ?? {}) as Record<string, unknown>;
+    const shodan = (ipRes.data.shodan ?? { ports: [], vulns: [], cpes: [] }) as {
+      ports: number[];
+      vulns: string[];
+      cpes: string[];
+    };
+    const linkedHostnames = (ipRes.data.linkedHostnames ?? []) as string[];
+    for (const h of linkedHostnames.slice(0, 10)) {
+      addPivot(pivots, seenPivots, h.replace(/^\*\./, ''), h, 'domain');
+    }
+    const details: Array<{ label: string; value: string }> = [];
+    if (rdap.networkName) details.push({ label: 'RDAP Network', value: String(rdap.networkName) });
+    if (rdap.cidr) details.push({ label: 'CIDR Range', value: String(rdap.cidr) });
+    if (rdap.organization) details.push({ label: 'Organization', value: String(rdap.organization) });
+    if (geo.asn) details.push({ label: 'ASN', value: `AS${String(geo.asn)} (${String(geo.isp ?? '')})` });
+    if (geo.country) details.push({ label: 'Location', value: [geo.city, geo.country].filter(Boolean).join(', ') });
+
+    const highlights: Array<{ label: string; items: string[] }> = [];
+    if (shodan.ports.length > 0) highlights.push({ label: 'Open Ports', items: shodan.ports.map(String) });
+    if (shodan.vulns.length > 0) highlights.push({ label: 'Known CVEs', items: shodan.vulns });
+    if (linkedHostnames.length > 0) highlights.push({ label: 'Linked Hostnames / SANs', items: linkedHostnames });
+
+    return {
+      ok: ipRes.ok,
+      kind: 'ip',
+      title: maybeIp.value,
+      subtitle: `Public IP · ${String(rdap.organization ?? geo.isp ?? 'Network Host')}`,
+      imageUrl: null,
+      url: `https://www.shodan.io/host/${encodeURIComponent(maybeIp.value)}`,
+      summary: ipRes.summary,
+      details,
+      stats: [
+        { label: 'Ports', value: shodan.ports.length },
+        { label: 'CVEs', value: shodan.vulns.length },
+        { label: 'Hostnames', value: linkedHostnames.length },
+      ],
+      links: [
+        { label: 'Shodan Host', url: `https://www.shodan.io/host/${encodeURIComponent(maybeIp.value)}` },
+        ...linkedHostnames.slice(0, 6).map((h) => ({ label: h, url: `https://${h.replace(/^\*\./, '')}` })),
+      ],
+      emails: [],
+      repos: [],
+      highlights,
       pivots,
     };
   }

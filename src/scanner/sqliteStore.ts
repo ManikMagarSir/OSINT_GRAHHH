@@ -7,6 +7,8 @@ import {
   findingIdentity,
   type AiConfigRecord,
   type AiToolTraceEntry,
+  type CaseListItem,
+  type CaseRecord,
   type FindingMetadata,
   type InstantFindingCandidate,
   type ScanAiRunRecord,
@@ -20,6 +22,8 @@ import type { FindingConfidence, FindingSeverity, FindingStatus, ScanSummary } f
 export type {
   AiConfigRecord,
   AiToolTraceEntry,
+  CaseListItem,
+  CaseRecord,
   FindingMetadata,
   InstantFindingCandidate,
   ScanAiRunRecord,
@@ -49,10 +53,22 @@ export class SqliteScanStore implements ScanStore {
 
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cases (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        root_target TEXT NOT NULL,
+        root_type TEXT NOT NULL CHECK (root_type IN ('domain', 'email', 'username', 'phone', 'ip')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cases_updated ON cases (updated_at DESC);
+
       CREATE TABLE IF NOT EXISTS scans (
         id TEXT PRIMARY KEY,
+        case_id TEXT REFERENCES cases(id) ON DELETE SET NULL,
         input_value TEXT NOT NULL,
-        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip')),
         mode TEXT NOT NULL DEFAULT 'passive',
         status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
         summary_json TEXT,
@@ -68,7 +84,7 @@ export class SqliteScanStore implements ScanStore {
         id TEXT PRIMARY KEY,
         scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
         input_value TEXT NOT NULL,
-        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+        input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip')),
         type TEXT NOT NULL,
         value TEXT NOT NULL,
         source TEXT NOT NULL,
@@ -110,33 +126,36 @@ export class SqliteScanStore implements ScanStore {
     `);
 
     this.ensureColumn('scans', 'mode', `TEXT NOT NULL DEFAULT 'passive'`);
+    this.ensureColumn('scans', 'case_id', 'TEXT REFERENCES cases(id) ON DELETE SET NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_scans_case ON scans (case_id, started_at ASC);');
     this.ensureColumn('findings', 'image_url', 'TEXT');
     this.ensureColumn('findings', 'metadata_json', 'TEXT');
     this.ensureColumn('findings', 'evidence', 'TEXT');
     this.ensureColumn('findings', 'fix_step', 'TEXT');
-    this.ensurePhoneInputTypeConstraint();
+    this.ensureInputTypeConstraint();
   }
 
-  private ensurePhoneInputTypeConstraint(): void {
+  private ensureInputTypeConstraint(): void {
     const scanTbl = this.db
       .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scans'`)
       .get() as { sql?: string } | undefined;
     const findTbl = this.db
       .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'`)
       .get() as { sql?: string } | undefined;
-    if (scanTbl?.sql?.includes("'phone'") && findTbl?.sql?.includes("'phone'")) {
+    if (scanTbl?.sql?.includes("'ip'") && findTbl?.sql?.includes("'ip'")) {
       return;
     }
 
     this.db.exec('PRAGMA foreign_keys = OFF;');
     this.db.exec('BEGIN');
     try {
-      if (scanTbl?.sql && !scanTbl.sql.includes("'phone'")) {
+      if (scanTbl?.sql && !scanTbl.sql.includes("'ip'")) {
         this.db.exec(`
           CREATE TABLE scans_new (
             id TEXT PRIMARY KEY,
+            case_id TEXT REFERENCES cases(id) ON DELETE SET NULL,
             input_value TEXT NOT NULL,
-            input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+            input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip')),
             mode TEXT NOT NULL DEFAULT 'passive',
             status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
             summary_json TEXT,
@@ -144,22 +163,23 @@ export class SqliteScanStore implements ScanStore {
             started_at TEXT NOT NULL,
             finished_at TEXT
           );
-          INSERT INTO scans_new (id, input_value, input_type, mode, status, summary_json, error, started_at, finished_at)
-          SELECT id, input_value, input_type, COALESCE(mode, 'passive'), status, summary_json, error, started_at, finished_at FROM scans;
+          INSERT INTO scans_new (id, case_id, input_value, input_type, mode, status, summary_json, error, started_at, finished_at)
+          SELECT id, case_id, input_value, input_type, COALESCE(mode, 'passive'), status, summary_json, error, started_at, finished_at FROM scans;
           DROP TABLE scans;
           ALTER TABLE scans_new RENAME TO scans;
           CREATE INDEX IF NOT EXISTS idx_scans_input ON scans (input_type, input_value, started_at DESC);
           CREATE INDEX IF NOT EXISTS idx_scans_started ON scans (started_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_scans_case ON scans (case_id, started_at ASC);
         `);
       }
 
-      if (findTbl?.sql && !findTbl.sql.includes("'phone'")) {
+      if (findTbl?.sql && !findTbl.sql.includes("'ip'")) {
         this.db.exec(`
           CREATE TABLE findings_new (
             id TEXT PRIMARY KEY,
             scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
             input_value TEXT NOT NULL,
-            input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+            input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip')),
             type TEXT NOT NULL,
             value TEXT NOT NULL,
             source TEXT NOT NULL,
@@ -209,9 +229,21 @@ export class SqliteScanStore implements ScanStore {
     }
   }
 
+  private mapCase(row: Record<string, unknown>): CaseRecord {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      rootTarget: String(row.root_target),
+      rootType: String(row.root_type) as ScanInputType,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
   private mapScan(row: Record<string, unknown>): ScanRecord {
     return {
       id: String(row.id),
+      caseId: row.case_id ? String(row.case_id) : null,
       inputValue: String(row.input_value),
       inputType: String(row.input_type) as ScanInputType,
       mode: String(row.mode ?? 'passive') === 'ai' ? 'ai' : 'passive',
@@ -258,22 +290,125 @@ export class SqliteScanStore implements ScanStore {
     };
   }
 
+  createCase(
+    title: string,
+    rootTarget: string,
+    rootType: ScanInputType,
+    now: Date = new Date(),
+  ): CaseRecord {
+    const id = crypto.randomUUID();
+    const ts = now.toISOString();
+    const cleanTitle = title.trim().slice(0, 120) || rootTarget;
+    this.db
+      .prepare(
+        `INSERT INTO cases (id, title, root_target, root_type, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, cleanTitle, rootTarget, rootType, ts, ts);
+    return {
+      id,
+      title: cleanTitle,
+      rootTarget,
+      rootType,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  }
+
+  listCases(limit = 40): CaseListItem[] {
+    const safeLimit = Math.min(Math.max(limit, 1), 100);
+    const rows = this.db
+      .prepare(
+        `SELECT c.*,
+                COUNT(s.id) AS scan_count,
+                COUNT(DISTINCT CASE WHEN s.id IS NOT NULL THEN s.input_type || ':' || s.input_value END) AS target_count
+         FROM cases c
+         LEFT JOIN scans s ON s.case_id = c.id
+         GROUP BY c.id
+         ORDER BY c.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...this.mapCase(r),
+      scanCount: Number(r.scan_count ?? 0),
+      targetCount: Number(r.target_count ?? 0),
+    }));
+  }
+
+  getCase(caseId: string): {
+    caseRecord: CaseRecord;
+    scans: ScanRecord[];
+    findings: StoredFinding[];
+    aiRuns: ScanAiRunRecord[];
+  } | null {
+    const caseRow = this.db.prepare(`SELECT * FROM cases WHERE id = ?`).get(caseId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!caseRow) return null;
+
+    const scanRows = this.db
+      .prepare(`SELECT * FROM scans WHERE case_id = ? ORDER BY started_at ASC`)
+      .all(caseId) as Array<Record<string, unknown>>;
+    const scans = scanRows.map((r) => this.mapScan(r));
+
+    const findingRows = this.db
+      .prepare(
+        `SELECT f.* FROM findings f
+         INNER JOIN scans s ON s.id = f.scan_id
+         WHERE s.case_id = ?
+         ORDER BY f.last_seen DESC`,
+      )
+      .all(caseId) as Array<Record<string, unknown>>;
+
+    const aiRows = this.db
+      .prepare(
+        `SELECT ar.* FROM scan_ai_runs ar
+         INNER JOIN scans s ON s.id = ar.scan_id
+         WHERE s.case_id = ?
+         ORDER BY ar.created_at ASC`,
+      )
+      .all(caseId) as Array<Record<string, unknown>>;
+
+    return {
+      caseRecord: this.mapCase(caseRow),
+      scans,
+      findings: findingRows.map((r) => this.mapFinding(r)),
+      aiRuns: aiRows.map((row) => ({
+        scanId: String(row.scan_id),
+        model: String(row.model),
+        baseUrl: String(row.base_url),
+        summary: String(row.summary),
+        toolTrace: JSON.parse(String(row.tool_calls_json)) as AiToolTraceEntry[],
+        steps: Number(row.steps),
+        createdAt: String(row.created_at),
+      })),
+    };
+  }
+
+  deleteCase(caseId: string): boolean {
+    const result = this.db.prepare(`DELETE FROM cases WHERE id = ?`).run(caseId);
+    return Number(result.changes) > 0;
+  }
+
   createScan(
     inputType: ScanInputType,
     inputValue: string,
     now: Date = new Date(),
     mode: ScanMode = 'passive',
+    caseId: string | null = null,
   ): ScanRecord {
     const id = crypto.randomUUID();
     const ts = now.toISOString();
     this.db
       .prepare(
-        `INSERT INTO scans (id, input_value, input_type, mode, status, started_at)
-         VALUES (?, ?, ?, ?, 'running', ?)`,
+        `INSERT INTO scans (id, case_id, input_value, input_type, mode, status, started_at)
+         VALUES (?, ?, ?, ?, ?, 'running', ?)`,
       )
-      .run(id, inputValue, inputType, mode, ts);
+      .run(id, caseId, inputValue, inputType, mode, ts);
     return {
       id,
+      caseId,
       inputValue,
       inputType,
       mode,
@@ -285,11 +420,6 @@ export class SqliteScanStore implements ScanStore {
     };
   }
 
-  /**
-   * Persist findings for a completed scan, calculating diff counts against the
-   * immediately previous completed scan for the same (input_type, input_value).
-   * Preserves manual 'accepted' triage status and risk notes across rescans.
-   */
   completeScan(
     scanId: string,
     inputType: ScanInputType,
@@ -401,7 +531,6 @@ export class SqliteScanStore implements ScanStore {
         });
       }
 
-      // Count previously open findings that are no longer reported.
       let resolvedCount = 0;
       for (const [key, prev] of prevFindingsMap.entries()) {
         if (!seenKeys.has(key) && prev.status === 'open') {
@@ -424,11 +553,17 @@ export class SqliteScanStore implements ScanStore {
         )
         .run(JSON.stringify(summary), ts, scanId);
 
-      this.db.exec('COMMIT');
-
       const updatedScanRow = this.db
         .prepare(`SELECT * FROM scans WHERE id = ?`)
         .get(scanId) as Record<string, unknown>;
+
+      if (updatedScanRow.case_id) {
+        this.db
+          .prepare(`UPDATE cases SET updated_at = ? WHERE id = ?`)
+          .run(ts, String(updatedScanRow.case_id));
+      }
+
+      this.db.exec('COMMIT');
 
       return {
         scan: this.mapScan(updatedScanRow),

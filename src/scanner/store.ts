@@ -40,8 +40,23 @@ export interface InstantFindingCandidate {
 
 export type ScanMode = 'passive' | 'ai';
 
+export interface CaseRecord {
+  id: string;
+  title: string;
+  rootTarget: string;
+  rootType: ScanInputType;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CaseListItem extends CaseRecord {
+  scanCount: number;
+  targetCount: number;
+}
+
 export interface ScanRecord {
   id: string;
+  caseId: string | null;
   inputValue: string;
   inputType: ScanInputType;
   mode: ScanMode;
@@ -107,11 +122,26 @@ export type MaybePromise<T> = T | Promise<T>;
 export interface ScanStore {
   readonly backend: 'sqlite' | 'postgres';
   init(): MaybePromise<void>;
+  createCase(
+    title: string,
+    rootTarget: string,
+    rootType: ScanInputType,
+    now?: Date,
+  ): MaybePromise<CaseRecord>;
+  listCases(limit?: number): MaybePromise<CaseListItem[]>;
+  getCase(caseId: string): MaybePromise<{
+    caseRecord: CaseRecord;
+    scans: ScanRecord[];
+    findings: StoredFinding[];
+    aiRuns: ScanAiRunRecord[];
+  } | null>;
+  deleteCase(caseId: string): MaybePromise<boolean>;
   createScan(
     inputType: ScanInputType,
     inputValue: string,
     now?: Date,
     mode?: ScanMode,
+    caseId?: string | null,
   ): MaybePromise<ScanRecord>;
   completeScan(
     scanId: string,

@@ -20,6 +20,10 @@ import {
   ADVANCED_OSINT_TOOLS_METADATA,
   executeAdvancedOsintTool,
 } from './osintToolsAdvanced';
+import {
+  EXTENDED_OSINT_TOOLS_METADATA,
+  executeExtendedOsintTool,
+} from './osintToolsExtended';
 import type { FindingMetadata, InstantFindingCandidate } from './sqliteStore';
 import { discoverWaybackArchive } from './waybackDiscovery';
 
@@ -413,6 +417,7 @@ export const OSINT_TOOLS_METADATA: readonly OsintToolMetadata[] = [
     },
   },
   ...ADVANCED_OSINT_TOOLS_METADATA,
+  ...EXTENDED_OSINT_TOOLS_METADATA,
   {
     name: 'record_finding',
     category: 'report',
@@ -1192,13 +1197,16 @@ export async function executeOsintTool(
       }
 
       default: {
-        const adv = await executeAdvancedOsintTool(toolName, args, ctx, {
+        const helpers = {
           fetchTextLimited,
           validatePublicDomain,
           sanitizeExternalUrl,
           isBlockedIpAddress,
-        });
+        };
+        const adv = await executeAdvancedOsintTool(toolName, args, ctx, helpers);
         if (adv) return adv;
+        const ext = await executeExtendedOsintTool(toolName, args, ctx, helpers);
+        if (ext) return ext;
         return {
           ok: false,
           summary: `Unknown tool: ${toolName}`,

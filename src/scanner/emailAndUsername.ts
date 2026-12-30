@@ -10,10 +10,11 @@ import {
   collectDnssecAndWildcardSnapshot,
   runPassiveDomainAudit,
 } from './passiveDomainAudit';
+import type { ScanInputType } from '../shared/detect';
 import { isPrivateIpLiteral } from '../shared/detect';
 import { executeOsintTool } from './osintTools';
 import { parsePhoneIntelligence } from './osintToolsAdvanced';
-import type { FindingMetadata, InstantFindingCandidate } from './sqliteStore';
+import type { FindingMetadata, InstantFindingCandidate } from './store';
 import { discoverWaybackArchive, toWaybackFindingCandidates } from './waybackDiscovery';
 
 const ROLE_ACCOUNT_LOCAL_PARTS = new Set([
@@ -770,15 +771,79 @@ export async function runEmailExposureAudit(email: string): Promise<InstantFindi
     }
   }
 
-  findings.push({
-    type: 'email_breach_check_skipped',
-    value: 'Historical breach databases are not queried (no HIBP API key configured)',
-    source: 'scanner:email_policy',
-    confidence: 'verified',
-    severity: 'info',
-    status: 'unknown',
-    platform: null,
-  });
+  const breachRes = await executeOsintTool(
+    'breach_and_paste_lookup',
+    { target: normalized },
+    { recordFinding: () => {} },
+  ).catch(() => null);
+
+  if (breachRes?.ok) {
+    const breaches = (breachRes.data.breaches ?? []) as Array<{
+      name: string;
+      date: string | null;
+      exposedData: string[];
+      source: string;
+    }>;
+    const pasteHits = (breachRes.data.pasteHits ?? []) as Array<{
+      title: string;
+      url: string;
+      site: string;
+      snippet: string;
+    }>;
+    const breachStatus = String(breachRes.data.breachStatus ?? 'unknown');
+
+    if (breaches.length > 0) {
+      for (const b of breaches.slice(0, 12)) {
+        findings.push({
+          type: 'breach_record_exposed',
+          value: `${b.name}${b.date ? ` (${b.date.slice(0, 10)})` : ''}`,
+          source: `scanner:${b.source}`,
+          confidence: 'medium',
+          severity: 'high',
+          status: 'open',
+          platform: 'breach',
+          evidence:
+            b.exposedData.length > 0
+              ? `Exposed data classes: ${b.exposedData.slice(0, 8).join(', ')}`
+              : 'Matched in public breach metadata catalog.',
+        });
+      }
+    } else if (breachStatus === 'none') {
+      findings.push({
+        type: 'email_breach_none',
+        value: 'No public breaches matched in XposedOrNot / HIBP public metadata',
+        source: 'scanner:breach_catalog',
+        confidence: 'medium',
+        severity: 'info',
+        status: 'fixed',
+        platform: 'breach',
+      });
+    } else {
+      findings.push({
+        type: 'email_breach_unknown',
+        value: 'Public breach metadata lookup timed out or was rate-limited (unknown)',
+        source: 'scanner:breach_catalog',
+        confidence: 'unknown',
+        severity: 'info',
+        status: 'unknown',
+        platform: 'breach',
+      });
+    }
+
+    for (const hit of pasteHits.slice(0, 6)) {
+      findings.push({
+        type: 'paste_leak_mention',
+        value: hit.url,
+        source: 'scanner:paste_search',
+        confidence: 'medium',
+        severity: 'high',
+        status: 'open',
+        platform: hit.site,
+        url: hit.url,
+        evidence: `${hit.title}${hit.snippet ? ` — ${hit.snippet}` : ''}`.slice(0, 260),
+      });
+    }
+  }
 
   return findings;
 }
@@ -959,18 +1024,163 @@ export async function runPhoneExposureAudit(phone: string): Promise<InstantFindi
   return findings;
 }
 
+export async function runIpExposureAudit(ip: string): Promise<InstantFindingCandidate[]> {
+  const res = await executeOsintTool('ip_osint_lookup', { ip }, { recordFinding: () => {} });
+  if (!res.ok) {
+    return [
+      {
+        type: 'ip_lookup_unknown',
+        value: res.summary,
+        source: 'scanner:ip_osint',
+        confidence: 'unknown',
+        severity: 'info',
+        status: 'unknown',
+        platform: 'ip',
+      },
+    ];
+  }
+
+  const rdap = (res.data.rdap ?? null) as {
+    networkName?: string | null;
+    country?: string | null;
+    cidr?: string | null;
+    organization?: string | null;
+  } | null;
+  const geo = (res.data.geo ?? null) as {
+    country?: string | null;
+    city?: string | null;
+    asn?: string | number | null;
+    isp?: string | null;
+    org?: string | null;
+  } | null;
+  const shodan = (res.data.shodan ?? { status: 'unknown', ports: [], cpes: [], hostnames: [], tags: [], vulns: [] }) as {
+    status: string;
+    ports: number[];
+    cpes: string[];
+    hostnames: string[];
+    tags: string[];
+    vulns: string[];
+  };
+  const tlsCert = (res.data.tlsCert ?? null) as {
+    subjectCn?: string | null;
+    subjectOrg?: string | null;
+    subjectAltNames?: string[];
+  } | null;
+  const linkedHostnames = (res.data.linkedHostnames ?? []) as string[];
+
+  const findings: InstantFindingCandidate[] = [
+    {
+      type: 'ip_profile_intel',
+      value: `${ip}${rdap?.organization || geo?.isp ? ` · ${rdap?.organization || geo?.isp}` : ''}`,
+      source: 'scanner:ip_rdap_geo',
+      confidence: 'verified',
+      severity: 'info',
+      status: 'open',
+      platform: 'ip',
+      url: `https://www.shodan.io/host/${encodeURIComponent(ip)}`,
+      evidence: [
+        rdap?.cidr ? `CIDR ${rdap.cidr}` : null,
+        geo?.asn ? `AS${geo.asn}` : null,
+        geo?.country ? `${geo.city ? `${geo.city}, ` : ''}${geo.country}` : rdap?.country ?? null,
+      ]
+        .filter(Boolean)
+        .join(' · ') || null,
+      metadata: {
+        displayName: ip,
+        company: rdap?.organization ?? (geo?.isp ? String(geo.isp) : null),
+        location: [geo?.city, geo?.country ?? rdap?.country].filter(Boolean).join(', ') || null,
+        bio: rdap?.networkName ? `Network: ${rdap.networkName}${rdap.cidr ? ` (${rdap.cidr})` : ''}` : null,
+        stats: [
+          { label: 'Ports', value: shodan.ports.length },
+          { label: 'CVEs', value: shodan.vulns.length },
+          { label: 'Hosts', value: linkedHostnames.length },
+        ],
+        links: linkedHostnames.slice(0, 10).map((host) => ({
+          label: host,
+          url: `https://${host}`,
+        })),
+      },
+    },
+  ];
+
+  if (shodan.ports.length > 0) {
+    findings.push({
+      type: 'ip_open_ports',
+      value: `${ip}: ports ${shodan.ports.join(', ')}`,
+      source: 'scanner:shodan_internetdb',
+      confidence: 'high',
+      severity: shodan.ports.some((p) => [21, 22, 23, 3389, 5432, 6379, 27017].includes(p)) ? 'medium' : 'low',
+      status: 'open',
+      platform: 'shodan',
+      url: `https://internetdb.shodan.io/${encodeURIComponent(ip)}`,
+      evidence: shodan.cpes.length > 0 ? `CPEs: ${shodan.cpes.slice(0, 4).join(', ')}` : null,
+    });
+  } else if (shodan.status === 'unknown') {
+    findings.push({
+      type: 'ip_shodan_unknown',
+      value: 'Shodan InternetDB query unavailable or rate-limited (unknown)',
+      source: 'scanner:shodan_internetdb',
+      confidence: 'unknown',
+      severity: 'info',
+      status: 'unknown',
+      platform: 'shodan',
+    });
+  }
+
+  for (const cve of shodan.vulns.slice(0, 12)) {
+    findings.push({
+      type: 'ip_known_cve',
+      value: `${cve} on ${ip}`,
+      source: 'scanner:shodan_internetdb',
+      confidence: 'medium',
+      severity: 'high',
+      status: 'open',
+      platform: 'shodan',
+      url: `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve)}`,
+      evidence: shodan.cpes.slice(0, 3).join(', ') || 'Reported passively by Shodan InternetDB',
+    });
+  }
+
+  if (tlsCert?.subjectAltNames && tlsCert.subjectAltNames.length > 0) {
+    findings.push({
+      type: 'tls_san_domains',
+      value: `${tlsCert.subjectAltNames.slice(0, 8).join(', ')}${tlsCert.subjectAltNames.length > 8 ? ` (+${tlsCert.subjectAltNames.length - 8} more)` : ''}`,
+      source: 'scanner:ip_tls',
+      confidence: 'verified',
+      severity: 'info',
+      status: 'open',
+      platform: 'tls',
+      metadata: {
+        displayName: `TLS SANs (${tlsCert.subjectAltNames.length})`,
+        company: tlsCert.subjectOrg ?? undefined,
+        links: tlsCert.subjectAltNames.slice(0, 10).map((d) => ({
+          label: d.replace(/^\*\./, ''),
+          url: `https://${d.replace(/^\*\./, '')}`,
+        })),
+      },
+    });
+  }
+
+  return findings;
+}
+
 export async function runInstantAudit(
-  type: 'domain' | 'email' | 'username' | 'phone',
+  type: ScanInputType,
   value: string,
 ): Promise<InstantFindingCandidate[]> {
+  if (type === 'ip') {
+    return runIpExposureAudit(value);
+  }
   if (type === 'phone') {
     return runPhoneExposureAudit(value);
   }
   if (type === 'domain') {
-    const [domainFindings, siteProfile, waybackRes] = await Promise.all([
+    const [domainFindings, siteProfile, waybackRes, infraPivotRes, breachRes] = await Promise.all([
       runPassiveDomainAudit(value),
       collectSiteProfileFinding(value),
       discoverWaybackArchive({ target: value, type: 'domain', limit: 120 }).catch(() => null),
+      executeOsintTool('favicon_and_ssl_pivot', { target: value }, { recordFinding: () => {} }).catch(() => null),
+      executeOsintTool('breach_and_paste_lookup', { target: value }, { recordFinding: () => {} }).catch(() => null),
     ]);
     const mapped: InstantFindingCandidate[] = domainFindings.map((f) => {
       if (f.type === 'bimi_present') {
@@ -989,6 +1199,78 @@ export async function runInstantAudit(
     });
     if (siteProfile) {
       mapped.unshift(siteProfile);
+    }
+    if (infraPivotRes?.ok) {
+      const fav = infraPivotRes.data.favicon as {
+        status?: string;
+        shodanHash?: number | null;
+        sha256?: string | null;
+        shodanQueryUrl?: string | null;
+        url?: string;
+      } | undefined;
+      const pivotDomains = (infraPivotRes.data.pivotDomains ?? []) as string[];
+      if (fav?.status === 'ok' && fav.shodanHash !== null && fav.shodanHash !== undefined) {
+        mapped.push({
+          type: 'domain_favicon_hash',
+          value: `http.favicon.hash:${fav.shodanHash}`,
+          source: 'scanner:favicon_mmh3',
+          confidence: 'verified',
+          severity: 'info',
+          status: 'open',
+          platform: 'shodan',
+          url: fav.shodanQueryUrl ?? null,
+          imageUrl: fav.url ?? null,
+          evidence: `SHA-256 ${String(fav.sha256 ?? '').slice(0, 20)}… · click to pivot on Shodan`,
+          metadata: {
+            displayName: `Favicon hash ${fav.shodanHash}`,
+            links: fav.shodanQueryUrl ? [{ label: 'Shodan favicon search', url: fav.shodanQueryUrl }] : [],
+          },
+        });
+      }
+      if (pivotDomains.length > 0) {
+        mapped.push({
+          type: 'tls_san_domains',
+          value: `${pivotDomains.slice(0, 8).join(', ')}${pivotDomains.length > 8 ? ` (+${pivotDomains.length - 8} more)` : ''}`,
+          source: 'scanner:tls_san_crt',
+          confidence: 'high',
+          severity: 'info',
+          status: 'open',
+          platform: 'tls',
+          metadata: {
+            displayName: `Shared Cert / SAN Domains (${pivotDomains.length})`,
+            links: pivotDomains.slice(0, 10).map((d) => ({ label: d, url: `https://${d}` })),
+          },
+        });
+      }
+    }
+    if (breachRes?.ok) {
+      const breaches = (breachRes.data.breaches ?? []) as Array<{ name: string; date: string | null; exposedData: string[] }>;
+      const pasteHits = (breachRes.data.pasteHits ?? []) as Array<{ title: string; url: string; site: string; snippet: string }>;
+      for (const b of breaches.slice(0, 8)) {
+        mapped.push({
+          type: 'breach_record_exposed',
+          value: `${b.name}${b.date ? ` (${b.date.slice(0, 10)})` : ''}`,
+          source: 'scanner:hibp_public_catalog',
+          confidence: 'high',
+          severity: 'high',
+          status: 'open',
+          platform: 'breach',
+          evidence: b.exposedData.length > 0 ? `Exposed data classes: ${b.exposedData.slice(0, 8).join(', ')}` : null,
+        });
+      }
+      for (const hit of pasteHits.slice(0, 5)) {
+        mapped.push({
+          type: 'paste_leak_mention',
+          value: hit.url,
+          source: 'scanner:paste_search',
+          confidence: 'medium',
+          severity: 'high',
+          status: 'open',
+          platform: hit.site,
+          url: hit.url,
+          evidence: `${hit.title}${hit.snippet ? ` — ${hit.snippet}` : ''}`.slice(0, 260),
+        });
+      }
     }
     if (waybackRes) {
       mapped.push(...toWaybackFindingCandidates(waybackRes));

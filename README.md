@@ -1,23 +1,25 @@
 # Exposure Audit
 
-A plug-and-play, single-user passive **OSINT** workbench for **domains**, **email addresses**, **usernames**, and **phone numbers** — backed by **SQLite** (`node:sqlite`) locally or **PostgreSQL** in a separate Docker `db` container, plus an optional **autonomous AI investigator** powered by any OpenAI-compatible API.
+A plug-and-play, single-user passive **OSINT** workbench for **domains**, **public IPs**, **email addresses**, **usernames**, and **phone numbers** — backed by **SQLite** (`node:sqlite`) locally or **PostgreSQL** in a separate Docker `db` container, plus an optional **autonomous AI investigator** powered by any OpenAI-compatible API.
 
 Zero login walls, zero verification gates, zero manual database setup: enter a target and scan.
 
 ## Features
 
-- **Auto-detecting input & Bulk scan** — Accepts domains/URLs, email addresses, `@usernames`, and E.164/local phone numbers (`+14155552671`), with manual type override and newline-separated batch scanning.
+- **Auto-detecting input & Bulk scan** — Accepts domains/URLs, public IPv4/IPv6 addresses, email addresses, `@usernames`, and E.164/local phone numbers (`+14155552671`), with manual type override and newline-separated batch scanning.
+- **Unified Case Dossiers & Auto-Merged Graph** — Pivoting from any profile card, Wayback hit, email, domain, or graph node automatically links scans into one **Case Dossier** and merges multi-hop entities into a unified interactive target graph.
 - **Wayback Machine Historical URL & Leak Discovery** — Built directly into both passive **Domain** & **Username** scans and a dedicated **Wayback** explorer tab. Queries Internet Archive CDX for archived web pages, direct snapshot links, and potentially leaked files (`.env`, `.git`, `.sql` dumps, backups, `wp-config`, `swagger`/`openapi`, keys/tokens), with one-click snapshot content extraction (`Inspect snapshot`).
-- **Visual profiles & click-to-inspect drill-downs** — Pulls public avatars, page metadata, Gravatar JSON profiles, GitHub repos/commit emails, dev.to/Keybase/HackerNews details, Wayback snapshots, and E.164 phone context on the first scan. Click any card in **Overview** to pull deeper OSINT and pivot directly to discovered emails, domains, phones, or handles.
+- **Visual profiles & click-to-inspect drill-downs** — Pulls public avatars, page metadata, Gravatar JSON profiles, GitHub repos/commit emails, Shodan open ports/CVEs, favicon hashes, TLS SANs, public breach metadata, Wayback snapshots, and E.164 phone context on the first scan.
 - **Deep passive checks (`Scan`)**:
-  - **Domains:** DNS (`A`, `AAAA`, `NS`, `MX`, `TXT`, `CAA`), SPF/DMARC, common DKIM selectors, BIMI logo/record, DNSSEC & wildcard DNS, TLS certificate validity & protocol, HTTP security headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`), cookie flag audit (values never stored), `/.well-known/security.txt`, homepage metadata/favicon extraction, and Wayback Machine historical URL/leak discovery.
-  - **Emails:** Role-address detection, Gravatar public avatar & profile lookup, domain MX/SPF/DMARC/DKIM/BIMI posture, and public keyserver/service links.
+  - **Domains:** DNS (`A`, `AAAA`, `NS`, `MX`, `TXT`, `CAA`), SPF/DMARC, common DKIM selectors, BIMI logo/record, DNSSEC & wildcard DNS, TLS certificate validity, SANs & protocol, HTTP security headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`), cookie flag audit (values never stored), `/.well-known/security.txt`, favicon MurmurHash3 fingerprint (`http.favicon.hash`), public breach metadata, and Wayback Machine historical URL/leak discovery.
+  - **Public IPs (`ip`):** PTR reverse DNS, RDAP/ASN allocation, geolocation, Shodan InternetDB open ports/CVEs/CPEs, and port 443 TLS certificate SANs.
+  - **Emails:** Role-address detection, Gravatar public avatar & profile lookup, XposedOrNot + HIBP public breach catalog metadata & paste-site mentions, and mail-domain MX/SPF/DMARC/DKIM/BIMI posture.
   - **Usernames:** Multi-platform profile discovery across 12 public platforms (`github`, `gitlab`, `npm`, `pypi`, `hackernews`, `devto`, `keybase`, `dockerhub`, `gravatar`, `codepen`, `replit`, `reddit`) plus Wayback Machine historical URL discovery across public developer/social prefixes.
   - **Phones:** E.164 country/region/timezone parsing, WhatsApp/Telegram pivots, exact-digit filtered open-web public mentions, and optional `NUMVERIFY_API_KEY` carrier lookup (private caller-ID databases such as Truecaller are never guessed and always report `unknown` without credentials).
-- **Autonomous AI Investigator (`AI Scan`)** — Connect any OpenAI-compatible provider (OpenAI, OpenRouter, Groq, DeepSeek, or local Ollama/LM Studio) to run multi-step investigations with **24 passive OSINT tools** and live SSE progress streaming (`tool_start`, `tool_done`, `finding`, `done`):
-  - Core network & identity: `dns_lookup`, `email_auth_audit`, `tls_inspect`, `http_security_audit`, `subdomain_crt_lookup`, `rdap_lookup`, `shodan_internetdb_lookup`, `check_username_platforms`, `gravatar_check`, `github_osint_lookup`, `wayback_archive_lookup` (domains + usernames), `fetch_public_page`
-  - Advanced discovery & cross-domain correlation: `web_scraper_extract`, `site_crawl_discovery`, `web_search_osint`, `wayback_page_snapshot`, `phone_osint_lookup`, `github_deep_search`, `pgp_keyserver_lookup`, `npm_pypi_osint`, `hackernews_osint_lookup`, `keybase_and_fediverse_lookup`, `reverse_infra_correlation`, `record_finding`
-- **Connected Exposure Graph, Triage & Reports** — Visualize findings and chained secondary emails/links in an interactive SVG graph, track remediation status (`open`, `accepted`, `fixed`) with risk notes across rescans, and export JSON or Markdown reports (including full AI tool traces).
+- **Autonomous AI Investigator (`AI Scan`)** — Connect any OpenAI-compatible provider (OpenAI, OpenRouter, Groq, DeepSeek, or local Ollama/LM Studio) to run multi-step investigations with **28 passive OSINT tools** and live SSE progress streaming (`tool_start`, `tool_done`, `finding`, `done`):
+  - Core network & identity: `dns_lookup`, `email_auth_audit`, `tls_inspect`, `http_security_audit`, `subdomain_crt_lookup`, `rdap_lookup`, `shodan_internetdb_lookup`, `ip_osint_lookup`, `check_username_platforms`, `gravatar_check`, `github_osint_lookup`, `wayback_archive_lookup` (domains + usernames), `fetch_public_page`
+  - Advanced discovery, SPAs, breaches & infrastructure pivots: `web_scraper_extract`, `js_rendered_scrape` (headless Chromium SPA extraction), `site_crawl_discovery`, `web_search_osint`, `wayback_page_snapshot`, `phone_osint_lookup`, `github_deep_search`, `pgp_keyserver_lookup`, `npm_pypi_osint`, `hackernews_osint_lookup`, `keybase_and_fediverse_lookup`, `reverse_infra_correlation`, `breach_and_paste_lookup`, `favicon_and_ssl_pivot`, `record_finding`
+- **Executive Exports (Print / PDF, HTML, Markdown & JSON)** — Print-optimized client-side PDF dossier view (`Print / PDF`), downloadable standalone HTML dossiers, ranked Markdown reports, and full JSON exports including merged graphs and AI tool traces.
 
 ## Quick Start
 
@@ -63,12 +65,14 @@ All variables in `.env.example` are optional overrides:
 ## API Endpoints
 
 - `GET /healthz` — Health check (`{ "status": "ok", "storage": "sqlite" | "postgres" }`)
-- `POST /api/scan` — Run instant passive scan (`{ input, type? }`)
+- `POST /api/scan` — Run instant passive scan (`{ input, type?, caseId? }`)
 - `POST /api/wayback/discover` — Wayback Machine historical URL, snapshot & leaked-file discovery (`{ input, type?, limit? }`)
+- `GET /api/cases` / `GET /api/cases/:id` / `DELETE /api/cases/:id` — List, open, or delete unified Case Dossiers & auto-merged graphs
+- `GET /api/cases/:id/report?format=json|markdown|html` — Export unified multi-target dossier
 - `GET /api/scans` / `GET /api/scans/:id` / `DELETE /api/scans/:id` — List, view, or delete saved scans & diffs
 - `PATCH /api/findings/:id` — Update finding triage status and risk notes
-- `GET /api/scans/:id/report?format=json|markdown` — Ranked report export with AI tool traces
-- `POST /api/osint/inspect` — Click-to-inspect drill-down for profiles, Wayback snapshots, domains, emails, and phones
+- `GET /api/scans/:id/report?format=json|markdown|html` — Ranked report export with AI tool traces
+- `POST /api/osint/inspect` — Click-to-inspect drill-down for profiles, IPs, Wayback snapshots, domains, emails, and phones
 - `GET /api/ai/config` / `PUT /api/ai/config` / `POST /api/ai/test` / `GET /api/ai/tools` — AI provider config (keys masked in responses) and tool catalog
 - `POST /api/ai/scan` / `POST /api/ai/scan/stream` — Autonomous AI investigation (JSON or SSE stream)
 

@@ -16,7 +16,17 @@ import {
   OSINT_TOOLS_METADATA,
   sanitizeExternalUrl,
 } from './osintTools';
-import { buildScanGraph, buildScanReport, renderScanMarkdown } from './scanReport';
+import { computeShodanFaviconHash } from './osintToolsExtended';
+import {
+  buildCaseGraph,
+  buildCaseReport,
+  buildScanGraph,
+  buildScanReport,
+  escHtml,
+  renderCaseHtmlDossier,
+  renderCaseMarkdown,
+  renderScanMarkdown,
+} from './scanReport';
 import { PostgresScanStore, type PgClientLike, type PgPoolLike } from './postgresStore';
 import { SqliteScanStore, type InstantFindingCandidate } from './sqliteStore';
 import { discoverWaybackArchive, toWaybackFindingCandidates } from './waybackDiscovery';
@@ -341,7 +351,7 @@ test('AI URL validation, key masking, and OSINT tool SSRF guards work strictly',
   assert.equal(rec.ok, true);
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0].url, null);
-  assert.equal(OSINT_TOOLS_METADATA.length, 24);
+  assert.equal(OSINT_TOOLS_METADATA.length, 28);
 
   // Shodan InternetDB blocks private IP and parses public IP ports/CVEs.
   const shodanBlocked = await executeOsintTool(
@@ -545,7 +555,7 @@ test('runAiOsintAgent executes multi-turn OpenAI tool calls and API keeps API ke
 
   try {
     const toolsRes = (await fetch(`${baseUrl}/api/ai/tools`).then((r) => r.json())) as { tools: unknown[] };
-    assert.equal(toolsRes.tools.length, 24);
+    assert.equal(toolsRes.tools.length, 28);
 
     const saveRes = (await fetch(`${baseUrl}/api/ai/config`, {
       method: 'PUT',
@@ -1038,6 +1048,7 @@ test('Wayback Machine discovery handles domain & username archives, leaked files
 
 test('PostgresScanStore uses strictly parameterized queries, transactions, and keeps rescan diffs + AI config', async () => {
   // Lightweight in-memory mock implementing pg Pool query semantics for parameterized SQL verification.
+  const cases: Array<Record<string, unknown>> = [];
   const scans: Array<Record<string, unknown>> = [];
   const findings: Array<Record<string, unknown>> = [];
   const aiConfigs: Array<Record<string, unknown>> = [];
@@ -1047,13 +1058,25 @@ test('PostgresScanStore uses strictly parameterized queries, transactions, and k
   const execSql = async (text: string, params?: readonly unknown[]) => {
     recordedQueries.push({ text, params });
     const sql = text.replace(/\s+/g, ' ').trim();
-    if (sql.startsWith('CREATE TABLE') || sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+    if (sql.startsWith('CREATE TABLE') || sql.startsWith('ALTER TABLE') || sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
       return { rows: [], rowCount: 0, command: 'OK', oid: 0, fields: [] };
     }
+    if (sql.startsWith('INSERT INTO cases')) {
+      const [id, title, rootTarget, rootType, createdAt, updatedAt] = params as string[];
+      cases.push({ id, title, root_target: rootTarget, root_type: rootType, created_at: createdAt, updated_at: updatedAt });
+      return { rows: [], rowCount: 1, command: 'INSERT', oid: 0, fields: [] };
+    }
+    if (sql.startsWith('UPDATE cases SET updated_at')) {
+      const [updatedAt, id] = params as string[];
+      const row = cases.find((c) => c.id === id);
+      if (row) row.updated_at = updatedAt;
+      return { rows: [], rowCount: row ? 1 : 0, command: 'UPDATE', oid: 0, fields: [] };
+    }
     if (sql.startsWith('INSERT INTO scans')) {
-      const [id, inputValue, inputType, mode, startedAt] = params as string[];
+      const [id, caseId, inputValue, inputType, mode, startedAt] = params as Array<string | null>;
       scans.push({
         id,
+        case_id: caseId,
         input_value: inputValue,
         input_type: inputType,
         mode,
@@ -1252,4 +1275,214 @@ test('plug-and-play local AI defaults, Docker host support, and optional env see
     store.close();
   }
 });
+
+test('Public IP detection, extended OSINT tools, unified Case Dossiers, auto-merged graph, and HTML/PDF export work', async () => {
+  // IP detection and SSRF blocking
+  assert.deepEqual(detectScanInput('8.8.8.8'), { type: 'ip', value: '8.8.8.8' });
+  assert.deepEqual(detectScanInput('2606:4700:4700::1111'), { type: 'ip', value: '2606:4700:4700::1111' });
+  assert.throws(() => detectScanInput('100.64.0.1')); // CGNAT blocked
+  assert.throws(() => detectScanInput('fe80::1')); // IPv6 link-local blocked
+  assert.throws(() => detectScanInput('0.0.0.0'));
+
+  // Shodan MurmurHash3 favicon hash deterministic output
+  const fav = computeShodanFaviconHash(Buffer.from('demo-favicon-bytes'));
+  assert.equal(typeof fav.shodanHash, 'number');
+  assert.equal(fav.sha256.length, 64);
+
+  // Headless browser SSRF block
+  const jsBlocked = await executeOsintTool(
+    'js_rendered_scrape',
+    { url: 'http://127.0.0.1:3000/admin' },
+    { recordFinding: () => {} },
+  );
+  assert.equal(jsBlocked.ok, false);
+
+  const extFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('ipwho.is')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          country: 'United States',
+          city: 'Mountain View',
+          connection: { asn: 15169, org: 'Google LLC', isp: 'Google LLC' },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('rdap.org/ip/')) {
+      return new Response(
+        JSON.stringify({ handle: 'NET-8-8-8-0-1', name: 'LVLT-GOGL-8-8-8', country: 'US' }),
+        { status: 200, headers: { 'content-type': 'application/rdap+json' } },
+      );
+    }
+    if (url.includes('internetdb.shodan.io')) {
+      return new Response(
+        JSON.stringify({ ports: [53, 443], cpes: ['cpe:/a:google:dns'], hostnames: ['dns.google'], vulns: ['CVE-2025-1234'] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('xposedornot.com')) {
+      return new Response(
+        JSON.stringify({
+          ExposedBreaches: {
+            breaches_details: [{ breach: 'ExampleBreach', xposed_date: '2023', xposed_data: 'Email addresses' }],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('haveibeenpwned.com/api/v3/breaches')) {
+      return new Response(
+        JSON.stringify([{ Name: 'ExampleCorpBreach', Domain: 'example.com', BreachDate: '2022-06-01', DataClasses: ['Emails'] }]),
+        { status: 200 },
+      );
+    }
+    if (url.includes('html.duckduckgo.com')) {
+      return new Response(
+        `<div class="result"><a class="result__a" href="https://pastebin.com/AbCd1234">Leaked notes example.com</a><a class="result__snippet">alice@example.com mentioned</a></div>`,
+        { status: 200 },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const ipRes = await executeOsintTool(
+    'ip_osint_lookup',
+    { ip: '8.8.8.8' },
+    { recordFinding: () => {}, fetchImpl: extFetch },
+  );
+  assert.equal(ipRes.ok, true);
+  const ipShodan = ipRes.data.shodan as { ports: number[]; vulns: string[] };
+  assert.deepEqual(ipShodan.ports, [53, 443]);
+  assert.deepEqual(ipShodan.vulns, ['CVE-2025-1234']);
+
+  const breachRes = await executeOsintTool(
+    'breach_and_paste_lookup',
+    { target: 'alice@example.com' },
+    { recordFinding: () => {}, fetchImpl: extFetch },
+  );
+  assert.equal(breachRes.ok, true);
+  assert.equal((breachRes.data.breaches as Array<{ name: string }>)[0]?.name, 'ExampleBreach');
+  assert.equal((breachRes.data.pasteHits as Array<{ site: string }>)[0]?.site, 'pastebin.com');
+
+  // Verify Unified Case Dossier persistence, auto-merging graph, HTML escaping, and HTTP endpoints
+  const store = new SqliteScanStore(':memory:');
+  const app = createInstantScanApp({
+    store,
+    auditor: async (type, value) => {
+      if (type === 'domain') {
+        return [
+          {
+            type: 'dns_a',
+            value: '8.8.8.8',
+            source: 'scanner:dns',
+            confidence: 'verified',
+            severity: 'info',
+            status: 'open',
+            platform: null,
+            metadata: { emails: ['sec@example.com'] },
+          },
+          {
+            type: 'domain_site_profile',
+            value: '<script>alert(1)</script>',
+            source: 'scanner:http',
+            confidence: 'verified',
+            severity: 'info',
+            status: 'open',
+            platform: 'website',
+          },
+        ];
+      }
+      return [
+        {
+          type: 'ip_open_ports',
+          value: '443',
+          source: 'scanner:shodan',
+          confidence: 'verified',
+          severity: 'medium',
+          status: 'open',
+          platform: 'shodan',
+        },
+      ];
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Root domain scan auto-creates a Case Dossier
+    const first = (await fetch(`${baseUrl}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'example.com' }),
+    }).then((r) => r.json())) as {
+      scan: { id: string; caseId: string };
+      caseDossier: { caseRecord: { id: string }; report: { targetsCount: number } };
+    };
+    assert.ok(first.scan.caseId);
+    assert.equal(first.caseDossier.report.targetsCount, 1);
+
+    // Pivoted IP scan attaches to the SAME caseId and auto-merges target hubs
+    const pivoted = (await fetch(`${baseUrl}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: '8.8.8.8', caseId: first.scan.caseId }),
+    }).then((r) => r.json())) as {
+      scan: { caseId: string };
+      caseDossier: {
+        report: { targetsCount: number; scansCount: number };
+        graph: { nodes: Array<{ id: string; kind: string }>; edges: Array<{ from: string; to: string }> };
+      };
+    };
+    assert.equal(pivoted.scan.caseId, first.scan.caseId);
+    assert.equal(pivoted.caseDossier.report.targetsCount, 2);
+    assert.equal(pivoted.caseDossier.report.scansCount, 2);
+    const targetNodes = pivoted.caseDossier.graph.nodes.filter((n) => n.kind === 'target');
+    assert.equal(targetNodes.length, 2);
+    // dns_a: 8.8.8.8 auto-connects example.com hub directly to 8.8.8.8 hub!
+    assert.ok(
+      pivoted.caseDossier.graph.edges.some(
+        (e) => e.from === 'target:example.com' && e.to === 'target:8.8.8.8',
+      ),
+    );
+
+    // HTML Dossier export escapes untrusted script tags cleanly
+    const htmlRes = await fetch(`${baseUrl}/api/cases/${first.scan.caseId}/report?format=html`);
+    assert.equal(htmlRes.status, 200);
+    const htmlBody = await htmlRes.text();
+    assert.equal(htmlBody.includes('<script>alert(1)</script>'), false);
+    assert.ok(htmlBody.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.equal(escHtml('<img onerror=x>'), '&lt;img onerror=x&gt;');
+
+    const mdRes = await fetch(`${baseUrl}/api/cases/${first.scan.caseId}/report?format=markdown`);
+    assert.equal(mdRes.status, 200);
+    const mdText = await mdRes.text();
+    assert.ok(mdText.includes('# Case Dossier: example.com'));
+    assert.ok(mdText.includes('| 8.8.8.8 | ip | 1 |'));
+
+    const casesList = (await fetch(`${baseUrl}/api/cases`).then((r) => r.json())) as {
+      cases: Array<{ id: string; targetCount: number }>;
+    };
+    assert.equal(casesList.cases.length, 1);
+    assert.equal(casesList.cases[0].targetCount, 2);
+
+    // Also test pure buildCaseReport / buildCaseGraph / renderCaseMarkdown / renderCaseHtmlDossier
+    const loaded = store.getCase(first.scan.caseId)!;
+    const pureReport = buildCaseReport(loaded.caseRecord, loaded.scans, loaded.findings, loaded.aiRuns);
+    const pureGraph = buildCaseGraph(loaded.caseRecord, loaded.scans, loaded.findings);
+    assert.equal(pureReport.targetsCount, 2);
+    assert.ok(pureGraph.nodes.some((n) => n.id === 'target:8.8.8.8'));
+    assert.ok(renderCaseMarkdown(pureReport).includes('Linked Targets'));
+    assert.ok(renderCaseHtmlDossier(pureReport).includes('Exposure Audit — Case Dossier'));
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    store.close();
+  }
+});
+
 

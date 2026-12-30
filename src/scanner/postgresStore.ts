@@ -5,6 +5,8 @@ import {
   findingIdentity,
   type AiConfigRecord,
   type AiToolTraceEntry,
+  type CaseListItem,
+  type CaseRecord,
   type FindingMetadata,
   type InstantFindingCandidate,
   type ScanAiRunRecord,
@@ -33,10 +35,22 @@ export interface PgPoolLike {
 }
 
 const POSTGRES_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS cases (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    root_target TEXT NOT NULL,
+    root_type TEXT NOT NULL CHECK (root_type IN ('domain', 'email', 'username', 'phone', 'ip')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_cases_updated ON cases (updated_at DESC);
+
   CREATE TABLE IF NOT EXISTS scans (
     id TEXT PRIMARY KEY,
+    case_id TEXT REFERENCES cases(id) ON DELETE SET NULL,
     input_value TEXT NOT NULL,
-    input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+    input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip')),
     mode TEXT NOT NULL DEFAULT 'passive',
     status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
     summary_json TEXT,
@@ -45,14 +59,19 @@ const POSTGRES_SCHEMA_SQL = `
     finished_at TEXT
   );
 
+  ALTER TABLE scans ADD COLUMN IF NOT EXISTS case_id TEXT REFERENCES cases(id) ON DELETE SET NULL;
+  ALTER TABLE scans DROP CONSTRAINT IF EXISTS scans_input_type_check;
+  ALTER TABLE scans ADD CONSTRAINT scans_input_type_check CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip'));
+
   CREATE INDEX IF NOT EXISTS idx_scans_input ON scans (input_type, input_value, started_at DESC);
   CREATE INDEX IF NOT EXISTS idx_scans_started ON scans (started_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_scans_case ON scans (case_id, started_at ASC);
 
   CREATE TABLE IF NOT EXISTS findings (
     id TEXT PRIMARY KEY,
     scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
     input_value TEXT NOT NULL,
-    input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone')),
+    input_type TEXT NOT NULL CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip')),
     type TEXT NOT NULL,
     value TEXT NOT NULL,
     source TEXT NOT NULL,
@@ -70,6 +89,9 @@ const POSTGRES_SCHEMA_SQL = `
     last_seen TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  ALTER TABLE findings DROP CONSTRAINT IF EXISTS findings_input_type_check;
+  ALTER TABLE findings ADD CONSTRAINT findings_input_type_check CHECK (input_type IN ('domain', 'email', 'username', 'phone', 'ip'));
 
   CREATE INDEX IF NOT EXISTS idx_findings_scan ON findings (scan_id);
   CREATE INDEX IF NOT EXISTS idx_findings_input ON findings (input_type, input_value);
@@ -147,9 +169,21 @@ export class PostgresScanStore implements ScanStore {
     }
   }
 
+  private mapCase(row: Record<string, unknown>): CaseRecord {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      rootTarget: String(row.root_target),
+      rootType: String(row.root_type) as ScanInputType,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
   private mapScan(row: Record<string, unknown>): ScanRecord {
     return {
       id: String(row.id),
+      caseId: row.case_id ? String(row.case_id) : null,
       inputValue: String(row.input_value),
       inputType: String(row.input_type) as ScanInputType,
       mode: String(row.mode ?? 'passive') === 'ai' ? 'ai' : 'passive',
@@ -186,21 +220,120 @@ export class PostgresScanStore implements ScanStore {
     };
   }
 
+  async createCase(
+    title: string,
+    rootTarget: string,
+    rootType: ScanInputType,
+    now: Date = new Date(),
+  ): Promise<CaseRecord> {
+    const id = crypto.randomUUID();
+    const ts = now.toISOString();
+    const cleanTitle = title.trim().slice(0, 120) || rootTarget;
+    await this.pool.query(
+      `INSERT INTO cases (id, title, root_target, root_type, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, cleanTitle, rootTarget, rootType, ts, ts],
+    );
+    return {
+      id,
+      title: cleanTitle,
+      rootTarget,
+      rootType,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  }
+
+  async listCases(limit = 40): Promise<CaseListItem[]> {
+    const safeLimit = Math.min(Math.max(limit, 1), 100);
+    const res = await this.pool.query<Record<string, unknown>>(
+      `SELECT c.*,
+              COUNT(s.id) AS scan_count,
+              COUNT(DISTINCT CASE WHEN s.id IS NOT NULL THEN s.input_type || ':' || s.input_value END) AS target_count
+       FROM cases c
+       LEFT JOIN scans s ON s.case_id = c.id
+       GROUP BY c.id
+       ORDER BY c.updated_at DESC
+       LIMIT $1`,
+      [safeLimit],
+    );
+    return res.rows.map((r) => ({
+      ...this.mapCase(r),
+      scanCount: Number(r.scan_count ?? 0),
+      targetCount: Number(r.target_count ?? 0),
+    }));
+  }
+
+  async getCase(caseId: string): Promise<{
+    caseRecord: CaseRecord;
+    scans: ScanRecord[];
+    findings: StoredFinding[];
+    aiRuns: ScanAiRunRecord[];
+  } | null> {
+    const caseRes = await this.pool.query<Record<string, unknown>>(
+      `SELECT * FROM cases WHERE id = $1`,
+      [caseId],
+    );
+    const caseRow = caseRes.rows[0];
+    if (!caseRow) return null;
+
+    const scansRes = await this.pool.query<Record<string, unknown>>(
+      `SELECT * FROM scans WHERE case_id = $1 ORDER BY started_at ASC`,
+      [caseId],
+    );
+    const findingsRes = await this.pool.query<Record<string, unknown>>(
+      `SELECT f.* FROM findings f
+       INNER JOIN scans s ON s.id = f.scan_id
+       WHERE s.case_id = $1
+       ORDER BY f.last_seen DESC`,
+      [caseId],
+    );
+    const aiRes = await this.pool.query<Record<string, unknown>>(
+      `SELECT ar.* FROM scan_ai_runs ar
+       INNER JOIN scans s ON s.id = ar.scan_id
+       WHERE s.case_id = $1
+       ORDER BY ar.created_at ASC`,
+      [caseId],
+    );
+
+    return {
+      caseRecord: this.mapCase(caseRow),
+      scans: scansRes.rows.map((r) => this.mapScan(r)),
+      findings: findingsRes.rows.map((r) => this.mapFinding(r)),
+      aiRuns: aiRes.rows.map((row) => ({
+        scanId: String(row.scan_id),
+        model: String(row.model),
+        baseUrl: String(row.base_url),
+        summary: String(row.summary),
+        toolTrace: JSON.parse(String(row.tool_calls_json)) as AiToolTraceEntry[],
+        steps: Number(row.steps),
+        createdAt: String(row.created_at),
+      })),
+    };
+  }
+
+  async deleteCase(caseId: string): Promise<boolean> {
+    const res = await this.pool.query(`DELETE FROM cases WHERE id = $1`, [caseId]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async createScan(
     inputType: ScanInputType,
     inputValue: string,
     now: Date = new Date(),
     mode: ScanMode = 'passive',
+    caseId: string | null = null,
   ): Promise<ScanRecord> {
     const id = crypto.randomUUID();
     const ts = now.toISOString();
     await this.pool.query(
-      `INSERT INTO scans (id, input_value, input_type, mode, status, started_at)
-       VALUES ($1, $2, $3, $4, 'running', $5)`,
-      [id, inputValue, inputType, mode, ts],
+      `INSERT INTO scans (id, case_id, input_value, input_type, mode, status, started_at)
+       VALUES ($1, $2, $3, $4, $5, 'running', $6)`,
+      [id, caseId, inputValue, inputType, mode, ts],
     );
     return {
       id,
+      caseId,
       inputValue,
       inputType,
       mode,
@@ -348,12 +481,16 @@ export class PostgresScanStore implements ScanStore {
         [JSON.stringify(summary), ts, scanId],
       );
 
-      await client.query('COMMIT');
-
       const scanRow = updatedScanRes.rows[0];
       if (!scanRow) {
         throw new Error(`Scan ${scanId} disappeared during completion.`);
       }
+
+      if (scanRow.case_id) {
+        await client.query(`UPDATE cases SET updated_at = $1 WHERE id = $2`, [ts, String(scanRow.case_id)]);
+      }
+
+      await client.query('COMMIT');
 
       return {
         scan: this.mapScan(scanRow),
