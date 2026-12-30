@@ -1,0 +1,6 @@
+{
+  "name": "Exposure Audit Gateway",
+  "description": "Self-hosted exposure audit gateway for verified domain, email, and username owners.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
