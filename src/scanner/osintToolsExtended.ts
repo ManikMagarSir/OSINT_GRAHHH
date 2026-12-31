@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
 import { isIpLiteral, isPrivateIpLiteral, tryDetectScanInput } from '../shared/detect';
-import type { OsintToolContext, OsintToolMetadata, OsintToolResult } from './osintTools';
+import {
+  coercePublicUrl,
+  isBlockedOrChallengeHtml,
+  pickStringArg,
+  safeJsonParse,
+  type OsintToolContext,
+  type OsintToolMetadata,
+  type OsintToolResult,
+} from './osintTools';
 import type { AdvancedToolHelpers } from './osintToolsAdvanced';
 
 const USER_AGENT = 'ExposureAuditLocal/1.0 (+passive-osint-tool)';
@@ -422,7 +430,9 @@ export async function executeExtendedOsintTool(
 ): Promise<OsintToolResult | null> {
   switch (toolName) {
     case 'ip_osint_lookup': {
-      const rawIp = typeof args.ip === 'string' ? args.ip.trim().replace(/^\[|\]$/g, '').toLowerCase() : '';
+      const rawIp = pickStringArg(args, ['ip', 'target', 'host', 'address'])
+        .replace(/^\[|\]$/g, '')
+        .toLowerCase();
       if (!rawIp || !isIpLiteral(rawIp)) {
         return { ok: false, summary: 'Provide a valid public IPv4 or IPv6 address.', data: { error: 'Invalid IP.' } };
       }
@@ -577,7 +587,7 @@ export async function executeExtendedOsintTool(
     }
 
     case 'js_rendered_scrape': {
-      const safeUrl = helpers.sanitizeExternalUrl(args.url);
+      const safeUrl = coercePublicUrl(pickStringArg(args, ['url', 'target', 'domain']));
       if (!safeUrl) {
         return {
           ok: false,
@@ -590,7 +600,14 @@ export async function executeExtendedOsintTool(
 
       const parsedUrl = new URL(safeUrl);
       if (!ctx.fetchImpl && net.isIP(parsedUrl.hostname) === 0) {
-        const resolved = await dns.lookup(parsedUrl.hostname, { all: true, verbatim: true });
+        const resolved = await dns.lookup(parsedUrl.hostname, { all: true, verbatim: true }).catch(() => []);
+        if (resolved.length === 0) {
+          return {
+            ok: false,
+            summary: `Hostname ${parsedUrl.hostname} did not resolve (unknown).`,
+            data: { url: safeUrl, status: 'unknown', error: 'DNS resolution failed.' },
+          };
+        }
         if (resolved.some((r) => helpers.isBlockedIpAddress(r.address))) {
           return {
             ok: false,
@@ -681,45 +698,60 @@ export async function executeExtendedOsintTool(
       }
 
       // Clean SSRF-safe fallback extracting SSR/hydration JSON + inline API endpoints.
-      const res = await helpers.fetchTextLimited(safeUrl, {
-        method: 'GET',
-        maxBytes: 250_000,
-        fetchImpl: ctx.fetchImpl,
-      });
-      const contacts = extractContactsAndHydration(res.body, res.url);
-      const inlineApiMatches = Array.from(
-        new Set(
-          Array.from(res.body.matchAll(/["']((?:https?:\/\/[^"'\s]+|\/api\/[a-zA-Z0-9/_-]+))["']/g))
-            .map((m) => m[1])
-            .slice(0, 20),
-        ),
-      );
-      const titleMatch = res.body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-      const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 180) : null;
+      try {
+        const res = await helpers.fetchTextLimited(safeUrl, {
+          method: 'GET',
+          maxBytes: 250_000,
+          fetchImpl: ctx.fetchImpl,
+        });
+        if (isBlockedOrChallengeHtml(res.status, res.body)) {
+          return {
+            ok: false,
+            summary: `HTTP ${res.status} bot challenge/blocked on ${res.url} (unknown)`,
+            data: { url: res.url, status: 'unknown', httpStatus: res.status, blockedByWaf: true },
+          };
+        }
+        const contacts = extractContactsAndHydration(res.body, res.url);
+        const inlineApiMatches = Array.from(
+          new Set(
+            Array.from(res.body.matchAll(/["']((?:https?:\/\/[^"'\s]+|\/api\/[a-zA-Z0-9/_-]+))["']/g))
+              .map((m) => m[1])
+              .slice(0, 20),
+          ),
+        );
+        const titleMatch = res.body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 180) : null;
 
-      return {
-        ok: true,
-        summary: `SPA hydration fallback scraped ${res.url} (Chromium unavailable): ${contacts.emails.length} email(s), ${contacts.phones.length} phone(s), ${inlineApiMatches.length} script endpoint(s)`,
-        data: {
-          url: res.url,
-          renderMode: 'static_hydration_fallback',
-          chromiumAvailable: Boolean(chromiumExe),
-          title,
-          excerpt: res.body
-            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-            .replace(/<[^>]+>/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 3000),
-          apiRequests: inlineApiMatches,
-          ...contacts,
-        },
-      };
+        return {
+          ok: true,
+          summary: `SPA hydration fallback scraped ${res.url} (Chromium unavailable): ${contacts.emails.length} email(s), ${contacts.phones.length} phone(s), ${inlineApiMatches.length} script endpoint(s)`,
+          data: {
+            url: res.url,
+            renderMode: 'static_hydration_fallback',
+            chromiumAvailable: Boolean(chromiumExe),
+            title,
+            excerpt: res.body
+              .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+              .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 3000),
+            apiRequests: inlineApiMatches,
+            ...contacts,
+          },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          summary: `JS scrape unavailable for ${safeUrl}: ${err instanceof Error ? err.message : 'timeout'}`,
+          data: { url: safeUrl, status: 'unknown', error: err instanceof Error ? err.message : 'Scrape failed' },
+        };
+      }
     }
 
     case 'breach_and_paste_lookup': {
-      const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
+      const rawTarget = pickStringArg(args, ['target', 'email', 'domain', 'username', 'phone', 'query']);
       if (!rawTarget) {
         return { ok: false, summary: 'target is required.', data: { error: 'target required.' } };
       }
@@ -913,7 +945,7 @@ export async function executeExtendedOsintTool(
     }
 
     case 'favicon_and_ssl_pivot': {
-      const raw = typeof args.target === 'string' ? args.target.trim() : '';
+      const raw = pickStringArg(args, ['target', 'domain', 'url', 'host']);
       if (!raw) {
         return { ok: false, summary: 'target is required.', data: { error: 'target required.' } };
       }
@@ -939,10 +971,12 @@ export async function executeExtendedOsintTool(
         // Keep /favicon.ico default.
       }
 
-      const [favRes, tlsCert] = await Promise.all([
-        fetchBinaryLimited(iconCandidateUrl, { timeoutMs: 5000, fetchImpl: ctx.fetchImpl }, helpers).catch(() => null),
+      const [favSettled, tlsSettled] = await Promise.allSettled([
+        fetchBinaryLimited(iconCandidateUrl, { timeoutMs: 5000, fetchImpl: ctx.fetchImpl }, helpers),
         ctx.fetchImpl ? Promise.resolve(null) : inspectTlsCertificateDetails(domain, 443, domain),
       ]);
+      const favRes = favSettled.status === 'fulfilled' ? favSettled.value : null;
+      const tlsCert = tlsSettled.status === 'fulfilled' ? tlsSettled.value : null;
 
       let favicon: {
         url: string;
@@ -990,17 +1024,19 @@ export async function executeExtendedOsintTool(
             { accept: 'application/json', timeoutMs: 6000, maxBytes: 250_000, fetchImpl: ctx.fetchImpl },
           );
           if (crtRes.status === 200) {
-            const rows = JSON.parse(crtRes.body) as Array<{ name_value?: string }>;
-            const set = new Set<string>();
-            for (const row of rows.slice(0, 200)) {
-              for (const entry of String(row.name_value ?? '').split('\n')) {
-                const clean = entry.trim().toLowerCase().replace(/^\*\./, '');
-                if (clean && clean !== domain && clean.includes('.') && !isPrivateIpLiteral(clean)) {
-                  set.add(clean);
+            const rows = safeJsonParse<Array<{ name_value?: string }>>(crtRes.body);
+            if (Array.isArray(rows)) {
+              const set = new Set<string>();
+              for (const row of rows.slice(0, 200)) {
+                for (const entry of String(row.name_value ?? '').split('\n')) {
+                  const clean = entry.trim().toLowerCase().replace(/^\*\./, '');
+                  if (clean && clean !== domain && clean.includes('.') && !isPrivateIpLiteral(clean)) {
+                    set.add(clean);
+                  }
                 }
               }
+              orgCrtDomains = Array.from(set).slice(0, 25);
             }
-            orgCrtDomains = Array.from(set).slice(0, 25);
           }
         } catch {
           // crt.sh org query optional.

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  ArrowUpRight,
+  ArrowRight,
   ExternalLink,
   Globe,
   Loader2,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { scanApi, type OsintInspectResult, type RankedScanFinding } from '../api';
 import type { ScanInputType } from '../shared/detect';
+import { describeFindingForHumans, friendlyTargetTypeLabel } from '../utils/plainEnglish';
 
 interface OsintMediaCardsProps {
   findings: RankedScanFinding[];
@@ -33,25 +34,25 @@ function getDisplayTitle(f: RankedScanFinding): string {
   if (f.metadata?.displayName) return f.metadata.displayName;
   if (f.platform === 'website' && f.metadata?.pageTitle) return f.metadata.pageTitle;
   if (f.platform && f.type === 'username_profile_found') return f.platform;
-  if (f.type === 'breach_record_exposed') return f.platform ? `${f.platform} breach` : f.value;
-  if (f.type === 'paste_leak_mention') return f.platform ? `${f.platform} paste` : f.value;
-  if (f.type === 'ip_profile_intel') return `IP ${f.value}`;
-  if (f.type === 'ip_open_ports') return 'Open ports (Shodan)';
-  if (f.type === 'ip_known_cve') return 'CVE candidates (Shodan)';
-  if (f.type === 'domain_favicon_hash') return 'Favicon fingerprint';
-  if (f.type === 'tls_san_domains') return 'TLS SAN hostnames';
-  return f.type;
+  if (f.type === 'breach_record_exposed') return f.platform ? `${f.platform} data breach` : f.value;
+  if (f.type === 'paste_leak_mention') return f.platform ? `${f.platform} leak` : f.value;
+  if (f.type === 'ip_profile_intel') return `Server ${f.value}`;
+  if (f.type === 'ip_open_ports') return 'Open server connections';
+  if (f.type === 'ip_known_cve') return 'Outdated software alert';
+  if (f.type === 'domain_favicon_hash') return 'Site icon match';
+  if (f.type === 'tls_san_domains') return 'Shared security certificate';
+  return describeFindingForHumans(f).title;
 }
 
 function getMonogram(f: RankedScanFinding): string {
-  if (f.type === 'wayback_leaked_file') return 'WB!';
-  if (f.type === 'wayback_archived_page') return 'WB';
-  if (f.type === 'ip_profile_intel' || f.type === 'ip_open_ports') return 'IP';
-  if (f.type === 'ip_known_cve') return 'CVE';
-  if (f.type === 'breach_record_exposed') return 'PWN';
-  if (f.type === 'paste_leak_mention') return 'PST';
-  if (f.type === 'domain_favicon_hash') return 'FAV';
-  if (f.type === 'tls_san_domains') return 'SAN';
+  if (f.type === 'wayback_leaked_file') return 'OLD';
+  if (f.type === 'wayback_archived_page') return 'ARC';
+  if (f.type === 'ip_profile_intel' || f.type === 'ip_open_ports') return 'NET';
+  if (f.type === 'ip_known_cve') return 'FIX';
+  if (f.type === 'breach_record_exposed') return 'LEAK';
+  if (f.type === 'paste_leak_mention') return 'TXT';
+  if (f.type === 'domain_favicon_hash') return 'ICO';
+  if (f.type === 'tls_san_domains') return 'SSL';
   const source = f.metadata?.displayName || f.platform || f.value || '?';
   return source.trim().slice(0, 2).toUpperCase();
 }
@@ -77,7 +78,7 @@ function SafeImage({
     return (
       <div
         aria-hidden="true"
-        className={`${className} flex items-center justify-center bg-slate-800 text-slate-300 font-mono text-sm font-semibold select-none`}
+        className={`${className} flex items-center justify-center bg-[#f5f6fb] text-slate-600 font-semibold text-xs select-none`}
       >
         {fallback}
       </div>
@@ -91,7 +92,7 @@ function SafeImage({
       loading="lazy"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
-      className={`${className} object-cover bg-slate-900`}
+      className={`${className} object-cover bg-[#f5f6fb]`}
     />
   );
 }
@@ -148,12 +149,22 @@ export function OsintMediaCards({
       return score(a) - score(b);
     });
 
-  // Reset open drawer when switching scans.
   useEffect(() => {
     setSelected(null);
     setInspectData(null);
     setInspectError(null);
   }, [scanInputValue, scanInputType]);
+
+  useEffect(() => {
+    if (!selected) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setSelected(null);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selected]);
 
   async function openCard(finding: RankedScanFinding) {
     setSelected(finding);
@@ -183,7 +194,7 @@ export function OsintMediaCards({
       });
       setInspectData(res);
     } catch (err) {
-      setInspectError(err instanceof Error ? err.message : 'Could not load deeper OSINT.');
+      setInspectError(err instanceof Error ? err.message : 'Could not load extra details.');
     } finally {
       setInspecting(false);
     }
@@ -200,32 +211,30 @@ export function OsintMediaCards({
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-sm font-medium text-slate-100">
-            Visual profiles &amp; assets ({cards.length})
-          </h3>
-          <p className="text-xs text-slate-400">
-            Click any image or profile card to pull targeted public OSINT, linked emails, repos, and pivots.
-          </p>
-        </div>
+    <div className="space-y-5">
+      <div className="space-y-1">
+        <h3 className="text-base font-bold text-slate-900">
+          What&apos;s out there ({cards.length})
+        </h3>
+        <p className="text-sm text-slate-600">
+          Click any card below to inspect public profile details, linked emails, or saved pages.
+        </p>
       </div>
 
       {cards.length === 0 ? (
-        <div className="border border-slate-800 bg-slate-900/40 p-6 text-xs text-slate-400">
-          No public avatars, site previews, or profile cards were returned on this pass. Check All findings or run AI Scan for deeper discovery.
+        <div className="rounded-2xl border border-[var(--color-border)] bg-white p-8 text-center text-sm text-slate-600">
+          No public photos, social accounts, or website previews were found. Check the All Clues tab for everything else.
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {cards.map((f) => {
             const isActive = selected?.id === f.id;
             const title = getDisplayTitle(f);
-            const subtitle = f.platform || f.type;
+            const human = describeFindingForHumans(f);
             const bio =
               f.metadata?.bio ||
               f.metadata?.pageDescription ||
-              (f.metadata?.displayName ? null : f.evidence) ||
+              (f.metadata?.displayName ? null : human.plainSummary) ||
               null;
             const hasStats = f.metadata?.stats && f.metadata.stats.length > 0;
             const isSite = f.type === 'domain_site_profile';
@@ -234,11 +243,12 @@ export function OsintMediaCards({
               <button
                 key={f.id}
                 type="button"
+                aria-expanded={isActive}
                 onClick={() => openCard(f)}
-                className={`group text-left border transition-colors p-4 flex flex-col gap-3 cursor-pointer ${
+                className={`group text-left rounded-2xl border transition-all p-5 flex flex-col gap-3.5 cursor-pointer ${
                   isActive
-                    ? 'border-emerald-500 bg-slate-900'
-                    : 'border-slate-800 bg-slate-900/50 hover:border-emerald-500/60 hover:bg-slate-900/80'
+                    ? 'border-indigo-600 bg-indigo-50/40 ring-2 ring-indigo-600/20'
+                    : 'border-[var(--color-border)] bg-white hover:border-indigo-500/60 hover:bg-[#f5f6fb]/70'
                 }`}
               >
                 <div className="flex items-start gap-3.5">
@@ -246,21 +256,19 @@ export function OsintMediaCards({
                     src={f.imageUrl}
                     alt={title}
                     fallback={getMonogram(f)}
-                    className={`shrink-0 border border-slate-700/80 ${
-                      isSite ? 'w-16 h-12 rounded-sm' : 'w-14 h-14 rounded-full'
+                    className={`shrink-0 border border-[var(--color-border)] ${
+                      isSite ? 'w-16 h-12 rounded-lg' : 'w-14 h-14 rounded-full'
                     }`}
                   />
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] uppercase tracking-wider text-emerald-400 truncate">
-                        {subtitle}
-                      </span>
-                      <ArrowUpRight className="h-3.5 w-3.5 text-slate-500 group-hover:text-emerald-400 shrink-0 transition-colors" />
+                    <div className="text-xs font-semibold text-indigo-700 truncate">
+                      {human.category}
+                      {f.platform ? ` · ${f.platform}` : ''}
                     </div>
-                    <div className="text-sm font-medium text-slate-100 truncate">{title}</div>
+                    <div className="text-base font-bold text-slate-900 truncate">{title}</div>
                     {(f.metadata?.location || f.metadata?.company) && (
-                      <div className="flex items-center gap-1 text-[11px] text-slate-400 truncate">
-                        <MapPin className="h-3 w-3 shrink-0 text-slate-500" />
+                      <div className="flex items-center gap-1 text-xs text-slate-600 truncate">
+                        <MapPin className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
                         <span className="truncate">
                           {[f.metadata?.company, f.metadata?.location].filter(Boolean).join(' · ')}
                         </span>
@@ -270,28 +278,31 @@ export function OsintMediaCards({
                 </div>
 
                 {bio && (
-                  <p className="text-xs text-slate-400 leading-relaxed line-clamp-2">{bio}</p>
+                  <p className="text-sm text-slate-600 leading-relaxed line-clamp-2">{bio}</p>
                 )}
 
-                <div className="mt-auto pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                  <div className="flex flex-wrap items-center gap-3 text-slate-300 tabular-nums">
+                <div className="mt-auto pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-3 text-slate-600 tabular-nums">
                     {hasStats ? (
                       f.metadata!.stats!.slice(0, 2).map((s) => (
                         <span key={s.label}>
-                          {s.value} <span className="text-slate-500">{s.label.toLowerCase()}</span>
+                          <strong className="font-semibold text-slate-900">{s.value}</strong> {s.label.toLowerCase()}
                         </span>
                       ))
                     ) : f.metadata?.links && f.metadata.links.length > 0 ? (
-                      <span className="text-slate-400">
-                        {f.metadata.links.length} link{f.metadata.links.length === 1 ? '' : 's'}
+                      <span>
+                        {f.metadata.links.length} public link{f.metadata.links.length === 1 ? '' : 's'}
                       </span>
                     ) : (
-                      <span className="text-slate-500 truncate max-w-[160px]">
-                        {f.imageUrl ? 'Image captured' : 'Public profile'}
+                      <span className={human.urgencyTone === 'danger' ? 'font-semibold text-rose-700' : 'text-slate-600'}>
+                        {human.urgencyLabel}
                       </span>
                     )}
                   </div>
-                  <span className="text-emerald-400 group-hover:text-emerald-300">Inspect</span>
+                  <span className="inline-flex items-center gap-1 font-semibold text-indigo-700 group-hover:text-indigo-800">
+                    Peek inside
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </span>
                 </div>
               </button>
             );
@@ -302,24 +313,25 @@ export function OsintMediaCards({
       {selected && (
         <section
           ref={inspectorRef}
-          aria-label="Entity drill-down inspector"
-          className="border border-emerald-500/50 bg-slate-900/90 p-5 space-y-5 scroll-mt-4"
+          aria-label="Item details panel"
+          className="rounded-2xl border border-indigo-600/40 bg-white p-6 space-y-5 scroll-mt-4"
         >
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-4">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--color-border)] pb-4">
             <div className="flex items-start gap-4 min-w-0">
               <SafeImage
                 src={inspectData?.imageUrl ?? selected.imageUrl}
                 alt={inspectData?.title ?? getDisplayTitle(selected)}
                 fallback={getMonogram(selected)}
-                className={`shrink-0 border border-slate-700 ${
-                  selected.type === 'domain_site_profile' ? 'w-24 h-16 rounded-sm' : 'w-20 h-20 rounded-full'
+                className={`shrink-0 border border-[var(--color-border)] ${
+                  selected.type === 'domain_site_profile' ? 'w-24 h-16 rounded-xl' : 'w-20 h-20 rounded-full'
                 }`}
               />
               <div className="min-w-0 space-y-1">
-                <div className="font-mono text-[11px] uppercase tracking-wider text-emerald-400">
-                  {inspectData?.subtitle ?? selected.platform ?? selected.type}
+                <div className="text-xs font-semibold text-indigo-700">
+                  {describeFindingForHumans(selected).category}
+                  {inspectData?.subtitle ? ` · ${inspectData.subtitle}` : selected.platform ? ` · ${selected.platform}` : ''}
                 </div>
-                <h4 className="text-lg font-semibold text-slate-100 break-words">
+                <h4 className="text-lg font-bold text-slate-900 wrap-anywhere">
                   {inspectData?.title ?? getDisplayTitle(selected)}
                 </h4>
                 {(inspectData?.url ?? selected.url) && (
@@ -327,10 +339,10 @@ export function OsintMediaCards({
                     href={inspectData?.url ?? selected.url ?? '#'}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-mono text-emerald-400 hover:text-emerald-300 break-all"
+                    className="inline-flex items-center gap-1 text-xs font-mono text-indigo-700 hover:text-indigo-800 underline underline-offset-2 wrap-anywhere"
                   >
                     <span>{inspectData?.url ?? selected.url}</span>
-                    <ExternalLink className="h-3 w-3 shrink-0" />
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                   </a>
                 )}
               </div>
@@ -340,45 +352,45 @@ export function OsintMediaCards({
               <button
                 type="button"
                 onClick={() => onPivot(getAiTarget(selected), undefined, aiConfigured ? 'ai' : 'passive')}
-                className="px-3 py-1.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                {aiConfigured ? 'Deep dive (AI)' : 'Scan target'}
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                {aiConfigured ? 'Ask AI Sidekick' : 'Look this up'}
               </button>
               <button
                 type="button"
-                aria-label="Close inspector"
+                aria-label="Close details panel"
                 onClick={() => setSelected(null)}
-                className="p-1.5 border border-slate-700 hover:border-slate-500 text-slate-300 cursor-pointer"
+                className="min-h-[40px] min-w-[40px] rounded-xl inline-flex items-center justify-center p-2 border border-[var(--color-border)] hover:border-slate-300 text-slate-600 hover:text-slate-900 cursor-pointer transition-colors"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
           </div>
 
           {inspecting && (
-            <div className="flex items-center gap-2 text-xs text-slate-300 py-3">
-              <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-              Pulling targeted public OSINT for {getDisplayTitle(selected)}…
+            <div className="flex items-center gap-2 text-sm text-slate-600 py-3">
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none text-indigo-700" aria-hidden="true" />
+              Gathering public details for {getDisplayTitle(selected)}…
             </div>
           )}
 
           {inspectError && (
-            <div className="border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
               {inspectError}
             </div>
           )}
 
           {!inspecting && inspectData && (
             <div className="space-y-5">
-              <p className="text-sm text-slate-300 leading-relaxed">{inspectData.summary}</p>
+              <p className="text-sm text-slate-700 leading-relaxed">{inspectData.summary}</p>
 
               {inspectData.stats.length > 0 && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3">
                   {inspectData.stats.map((s) => (
-                    <div key={s.label} className="border border-slate-800 bg-[#0b0f17] px-3 py-2">
-                      <div className="text-[11px] text-slate-500">{s.label}</div>
-                      <div className="font-mono text-base font-semibold text-slate-100 tabular-nums">
+                    <div key={s.label} className="rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] px-3.5 py-2.5">
+                      <div className="text-xs text-slate-600">{s.label}</div>
+                      <div className="text-base font-bold text-slate-900 tabular-nums mt-0.5">
                         {s.value}
                       </div>
                     </div>
@@ -387,38 +399,38 @@ export function OsintMediaCards({
               )}
 
               {inspectData.details.length > 0 && (
-                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-xs border-t border-slate-800 pt-4">
+                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 text-sm border-t border-[var(--color-border)] pt-4">
                   {inspectData.details.map((d) => (
-                    <div key={d.label} className="space-y-0.5">
-                      <dt className="text-slate-500 font-mono text-[11px]">{d.label}</dt>
-                      <dd className="text-slate-200 break-words">{d.value}</dd>
+                    <div key={d.label} className="space-y-0.5 min-w-0">
+                      <dt className="text-xs font-medium text-slate-500">{d.label}</dt>
+                      <dd className="text-slate-900 wrap-anywhere">{d.value}</dd>
                     </div>
                   ))}
                 </dl>
               )}
 
               {inspectData.emails.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-4">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-                    <Mail className="h-3.5 w-3.5 text-emerald-400" />
-                    Public emails discovered ({inspectData.emails.length})
+                <div className="space-y-2.5 border-t border-[var(--color-border)] pt-4">
+                  <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    <Mail className="h-4 w-4 text-indigo-700" aria-hidden="true" />
+                    Public email addresses found ({inspectData.emails.length})
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {inspectData.emails.map((em) => (
                       <div
                         key={em.email}
-                        className="border border-slate-800 bg-[#0b0f17] px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                        className="rounded-xl border border-[var(--color-border)] bg-[#f5f6fb] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
                       >
                         <div className="min-w-0">
-                          <div className="font-mono text-emerald-300 truncate">{em.email}</div>
-                          {em.context && <div className="text-[11px] text-slate-500 truncate">{em.context}</div>}
+                          <div className="font-mono text-slate-900 truncate">{em.email}</div>
+                          {em.context && <div className="text-slate-600 truncate mt-0.5">{em.context}</div>}
                         </div>
                         <button
                           type="button"
                           onClick={() => onPivot(em.email, 'email', 'passive')}
-                          className="text-[11px] font-medium text-slate-300 hover:text-emerald-400 shrink-0 cursor-pointer"
+                          className="min-h-[34px] px-2.5 rounded-lg bg-white border border-[var(--color-border)] hover:border-indigo-600 text-xs font-medium text-indigo-700 shrink-0 cursor-pointer transition-colors"
                         >
-                          Pivot
+                          Check email
                         </button>
                       </div>
                     ))}
@@ -427,15 +439,15 @@ export function OsintMediaCards({
               )}
 
               {inspectData.repos.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-4">
-                  <div className="text-xs font-medium text-slate-200">
-                    Recent public repositories ({inspectData.repos.length})
+                <div className="space-y-2.5 border-t border-[var(--color-border)] pt-4">
+                  <div className="text-sm font-semibold text-slate-900">
+                    Public code projects ({inspectData.repos.length})
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {inspectData.repos.map((repo) => (
                       <div
                         key={repo.name}
-                        className="border border-slate-800 bg-[#0b0f17] p-3 space-y-1 text-xs"
+                        className="rounded-xl border border-[var(--color-border)] bg-[#f5f6fb] p-3.5 space-y-1 text-xs"
                       >
                         <div className="flex items-baseline justify-between gap-2">
                           {repo.url ? (
@@ -443,19 +455,19 @@ export function OsintMediaCards({
                               href={repo.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="font-mono font-medium text-emerald-400 hover:text-emerald-300 truncate"
+                              className="font-medium text-indigo-700 hover:text-indigo-800 underline underline-offset-2 truncate"
                             >
                               {repo.name}
                             </a>
                           ) : (
-                            <span className="font-mono font-medium text-slate-100 truncate">{repo.name}</span>
+                            <span className="font-medium text-slate-900 truncate">{repo.name}</span>
                           )}
-                          <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                          <span className="text-slate-600 tabular-nums shrink-0">
                             {repo.language ? `${repo.language} · ` : ''}★ {repo.stars}
                           </span>
                         </div>
                         {repo.description && (
-                          <p className="text-[11px] text-slate-400 line-clamp-2">{repo.description}</p>
+                          <p className="text-slate-600 line-clamp-2">{repo.description}</p>
                         )}
                       </div>
                     ))}
@@ -464,13 +476,13 @@ export function OsintMediaCards({
               )}
 
               {inspectData.highlights.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-slate-800 pt-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-[var(--color-border)] pt-4">
                   {inspectData.highlights.map((group) => (
                     <div key={group.label} className="space-y-1.5">
-                      <div className="text-xs font-medium text-slate-200">{group.label}</div>
-                      <ul className="border border-slate-800 bg-[#0b0f17] divide-y divide-slate-800/70 max-h-44 overflow-y-auto text-[11px] font-mono">
+                      <div className="text-xs font-semibold text-slate-900">{group.label}</div>
+                      <ul className="rounded-xl border border-[var(--color-border)] bg-[#f5f6fb] divide-y divide-slate-200 max-h-44 overflow-y-auto text-xs font-mono">
                         {group.items.map((item) => (
-                          <li key={item} className="px-2.5 py-1.5 text-slate-300 break-all">
+                          <li key={item} className="px-3 py-2 text-slate-700 wrap-anywhere">
                             {item}
                           </li>
                         ))}
@@ -481,10 +493,10 @@ export function OsintMediaCards({
               )}
 
               {inspectData.links.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-4">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-                    <Globe className="h-3.5 w-3.5 text-slate-400" />
-                    Cross-links found ({inspectData.links.length})
+                <div className="space-y-2 border-t border-[var(--color-border)] pt-4">
+                  <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    <Globe className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                    Connected links ({inspectData.links.length})
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {inspectData.links.map((l) => (
@@ -493,10 +505,10 @@ export function OsintMediaCards({
                         href={l.url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-2.5 py-1 border border-slate-700 hover:border-emerald-500 text-xs font-mono text-slate-300 hover:text-emerald-300 inline-flex items-center gap-1"
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl border border-[var(--color-border)] bg-[#f5f6fb] hover:border-indigo-600 text-xs font-medium text-slate-700 hover:text-indigo-800 inline-flex items-center gap-1.5 transition-colors"
                       >
                         <span>{l.label}</span>
-                        <ExternalLink className="h-3 w-3 shrink-0" />
+                        <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                       </a>
                     ))}
                   </div>
@@ -504,10 +516,10 @@ export function OsintMediaCards({
               )}
 
               {inspectData.pivots.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-4">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-                    <Search className="h-3.5 w-3.5 text-emerald-400" />
-                    Pivot to related targets
+                <div className="space-y-2 border-t border-[var(--color-border)] pt-4">
+                  <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    <Search className="h-4 w-4 text-indigo-700" aria-hidden="true" />
+                    Related clues you can check next
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {inspectData.pivots.map((p) => (
@@ -515,10 +527,10 @@ export function OsintMediaCards({
                         key={`${p.type}-${p.value}`}
                         type="button"
                         onClick={() => onPivot(p.value, p.type, 'passive')}
-                        className="px-2.5 py-1.5 border border-slate-700 hover:border-emerald-500 bg-[#0b0f17] text-xs font-mono text-slate-200 hover:text-emerald-300 inline-flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl border border-[var(--color-border)] bg-white hover:border-indigo-600 hover:bg-indigo-50/40 text-xs text-slate-800 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                       >
-                        <span className="text-slate-500">{p.type}:</span>
-                        <span>{p.label}</span>
+                        <span className="text-slate-500">{friendlyTargetTypeLabel(p.type)}:</span>
+                        <span className="font-mono font-medium">{p.label}</span>
                       </button>
                     ))}
                   </div>

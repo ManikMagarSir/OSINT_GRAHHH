@@ -326,6 +326,7 @@ export const scanApi = {
       let eventName = 'message';
       const dataLines: string[] = [];
       for (const line of lines) {
+        if (!line || line.startsWith(':')) continue;
         if (line.startsWith('event:')) {
           eventName = line.slice(6).trim();
         } else if (line.startsWith('data:')) {
@@ -333,7 +334,12 @@ export const scanApi = {
         }
       }
       if (dataLines.length === 0) return;
-      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
       if (eventName === 'start') {
         callbacks.onStart?.(parsed as Parameters<NonNullable<AiStreamCallbacks['onStart']>>[0]);
       } else if (eventName === 'step') {
@@ -354,7 +360,7 @@ export const scanApi = {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
       const blocks = buffer.split('\n\n');
       buffer = blocks.pop() ?? '';
       for (const block of blocks) {

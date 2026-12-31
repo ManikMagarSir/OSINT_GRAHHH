@@ -12,6 +12,7 @@ import { inspectOsintEntity } from './osintInspect';
 import { parsePhoneIntelligence } from './osintToolsAdvanced';
 import {
   executeOsintTool,
+  getOpenAiToolsForInput,
   isBlockedIpAddress,
   OSINT_TOOLS_METADATA,
   sanitizeExternalUrl,
@@ -1484,5 +1485,259 @@ test('Public IP detection, extended OSINT tools, unified Case Dossiers, auto-mer
     store.close();
   }
 });
+
+test('OSINT tools normalize parameter aliases and survive partial upstream/HTML/WAF failures', async () => {
+  const recorded: InstantFindingCandidate[] = [];
+  const flakyFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('crt.sh')) {
+      return new Response('<html><body>502 Bad Gateway</body></html>', { status: 200 });
+    }
+    if (url.includes('rdap.org/domain/')) {
+      return new Response(
+        JSON.stringify({ ldhName: 'example.com', status: ['active'], events: [] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('api.github.com/users/octocat/repos')) {
+      throw new Error('upstream timeout');
+    }
+    if (url.includes('api.github.com/users/octocat/events/public')) {
+      return new Response('rate limit', { status: 403 });
+    }
+    if (url.includes('api.github.com/users/octocat/gists')) {
+      throw new Error('gists timeout');
+    }
+    if (url.includes('api.github.com/users/octocat/orgs')) {
+      return new Response(JSON.stringify([{ login: 'github', description: 'GitHub org' }]), { status: 200 });
+    }
+    if (url.includes('api.github.com/users/octocat')) {
+      return new Response(
+        JSON.stringify({ login: 'octocat', public_repos: 8, followers: 100, html_url: 'https://github.com/octocat' }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('registry.npmjs.org')) {
+      return new Response(
+        JSON.stringify({
+          objects: [{ package: { name: 'demo-pkg', version: '1.0.0', publisher: { email: 'dev@example.com' } } }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('pypi.org/user/')) {
+      throw new Error('pypi reset');
+    }
+    if (url.includes('keybase.io') || url.includes('mastodon.social')) {
+      return new Response('<html>temporary edge html</html>', { status: 200 });
+    }
+    if (url.includes('waf-blocked.example')) {
+      return new Response('<html><title>Just a moment...</title>Cloudflare attention required</html>', { status: 403 });
+    }
+    if (url.includes('example.com')) {
+      return new Response('<html><title>Example Home</title><body><a href="mailto:hi@example.com">Mail</a></body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  // Alias coercion: url -> domain, target -> domain, profile URL -> username, domain -> url.
+  const rdapAlias = await executeOsintTool(
+    'rdap_lookup',
+    { url: 'https://example.com/about' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(rdapAlias.ok, true);
+  assert.equal(rdapAlias.data.domain, 'example.com');
+
+  const scrapeAlias = await executeOsintTool(
+    'web_scraper_extract',
+    { domain: 'example.com' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(scrapeAlias.ok, true);
+  assert.ok((scrapeAlias.data.emails as string[]).includes('hi@example.com'));
+
+  // Cloudflare/WAF block detection marks status: 'unknown' honestly.
+  const wafBlocked = await executeOsintTool(
+    'web_scraper_extract',
+    { url: 'https://waf-blocked.example/' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(wafBlocked.ok, false);
+  assert.equal(wafBlocked.data.status, 'unknown');
+  assert.equal(wafBlocked.data.blockedByWaf, true);
+
+  // HTML 200 from crt.sh or Keybase/Mastodon never crashes JSON.parse.
+  const crtHtml = await executeOsintTool(
+    'subdomain_crt_lookup',
+    { target: 'example.com' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(crtHtml.ok, false);
+  assert.equal(crtHtml.data.status, 'unknown');
+
+  const kbHtml = await executeOsintTool(
+    'keybase_and_fediverse_lookup',
+    { username: '@octocat' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(kbHtml.ok, true);
+  assert.equal(kbHtml.data.mastodon, null);
+
+  // Partial Promise.allSettled resilience in GitHub and npm/PyPI lookups.
+  const ghPartial = await executeOsintTool(
+    'github_osint_lookup',
+    { target: 'https://github.com/octocat' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(ghPartial.ok, true);
+  assert.equal((ghPartial.data.profile as { login: string }).login, 'octocat');
+
+  const ghDeepPartial = await executeOsintTool(
+    'github_deep_search',
+    { username: '@octocat' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(ghDeepPartial.ok, true);
+  assert.equal((ghDeepPartial.data.orgs as Array<{ login: string }>)[0]?.login, 'github');
+
+  const npmPartial = await executeOsintTool(
+    'npm_pypi_osint',
+    { username: '@octocat' },
+    { recordFinding: () => {}, fetchImpl: flakyFetch },
+  );
+  assert.equal(npmPartial.ok, true);
+  assert.equal((npmPartial.data.npmPackages as Array<{ name: string }>)[0]?.name, 'demo-pkg');
+  assert.equal(npmPartial.data.pypiProfileStatus, 'unknown');
+
+  // record_finding coerces severity/status aliases and stringified metadata JSON.
+  const recAlias = await executeOsintTool(
+    'record_finding',
+    {
+      type: 'email_exposed',
+      value: 'hi@example.com',
+      severity: 'warning',
+      status: 'confirmed',
+      metadata: JSON.stringify({ emails: ['hi@example.com'], links: ['https://example.com'] }),
+    },
+    { recordFinding: (c) => recorded.push(c) },
+  );
+  assert.equal(recAlias.ok, true);
+  assert.equal(recorded[0].severity, 'medium');
+  assert.equal(recorded[0].status, 'open');
+  assert.equal(recorded[0].metadata?.links?.[0]?.url, 'https://example.com/');
+});
+
+test('runAiOsintAgent scopes tools per input, retries transient 429/temperature errors, and saves final-step findings', async () => {
+  const domainTools = getOpenAiToolsForInput('domain').map((t) => t.function.name);
+  const phoneTools = getOpenAiToolsForInput('phone').map((t) => t.function.name);
+  assert.ok(domainTools.includes('dns_lookup'));
+  assert.ok(domainTools.includes('record_finding'));
+  assert.equal(domainTools.includes('phone_osint_lookup'), false);
+  assert.ok(phoneTools.includes('phone_osint_lookup'));
+  assert.ok(phoneTools.includes('record_finding'));
+  assert.ok(phoneTools.length < OSINT_TOOLS_METADATA.length);
+
+  let llmCall = 0;
+  let capturedPrompt = '';
+  const resilientLlmFetch: typeof fetch = async (_url, init) => {
+    llmCall += 1;
+    const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+      temperature?: number;
+      messages?: Array<{ role: string; content: string | null }>;
+    };
+    if (llmCall === 1) {
+      capturedPrompt = reqBody.messages?.[0]?.content ?? '';
+      return new Response(JSON.stringify({ error: { message: 'Unsupported parameter: temperature' } }), { status: 400 });
+    }
+    if (llmCall === 2) {
+      assert.equal('temperature' in reqBody, false);
+      return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429 });
+    }
+    if (llmCall === 3) {
+      // Returns tool call with object-typed arguments and omitted id.
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    type: 'function',
+                    function: { name: 'rdap_lookup', arguments: { domain: 'example.com' } },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (llmCall === 4) {
+      // Model tries to stop without calling record_finding -> agent nudges it once.
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'Looks good.' } }],
+        }),
+        { status: 200 },
+      );
+    }
+    // Step 3 (final allowed step with maxSteps=3): model emits record_finding on final turn!
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: 'Domain example.com registered.',
+              tool_calls: [
+                {
+                  id: 'call_final',
+                  type: 'function',
+                  function: {
+                    name: 'record_finding',
+                    arguments: JSON.stringify({
+                      type: 'domain_registered',
+                      value: 'example.com',
+                      severity: 'info',
+                      status: 'open',
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  };
+
+  const toolFetch: typeof fetch = async () =>
+    new Response(JSON.stringify({ ldhName: 'example.com', status: ['active'] }), { status: 200 });
+
+  const result = await runAiOsintAgent({
+    config: { baseUrl: 'https://api.example-llm.test/v1', model: 'reasoning-model', apiKey: 'sk-test' },
+    inputType: 'domain',
+    inputValue: 'example.com',
+    maxSteps: 3,
+    fetchImpl: resilientLlmFetch,
+    toolFetchImpl: toolFetch,
+  });
+
+  assert.ok(capturedPrompt.includes('Passive public OSINT ONLY'));
+  assert.equal(llmCall, 5);
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].type, 'domain_registered');
+  assert.ok(result.toolTrace.some((t) => t.tool === 'rdap_lookup' && t.ok));
+  assert.ok(result.toolTrace.some((t) => t.tool === 'record_finding' && t.ok));
+});
+
 
 

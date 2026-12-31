@@ -1,5 +1,23 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, ExternalLink, List, Printer, RefreshCw, Search, Sparkles, Square } from 'lucide-react';
+import {
+  AlertTriangle,
+  Archive,
+  AtSign,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Globe,
+  History,
+  Info,
+  List,
+  Mail,
+  Phone,
+  Printer,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Square,
+} from 'lucide-react';
 import {
   scanApi,
   type AiConfigView,
@@ -20,6 +38,13 @@ import { ScanGraphView } from './components/ScanGraphView';
 import { ScanHistoryView } from './components/ScanHistoryView';
 import { WaybackPanel } from './components/WaybackPanel';
 import { tryDetectScanInput, type ScanInputType } from './shared/detect';
+import {
+  describeFindingForHumans,
+  FRIENDLY_TARGET_PLACEHOLDERS,
+  friendlyStatusLabel,
+  friendlyTargetTypeLabel,
+  summarizeReportForHumans,
+} from './utils/plainEnglish';
 
 interface LiveAiState {
   step: number;
@@ -44,22 +69,65 @@ const MAX_BULK_TARGETS = 20;
 
 type NavTab = 'scanner' | 'wayback' | 'ai' | 'history';
 type ResultTab = 'overview' | 'dossier' | 'wayback' | 'findings' | 'graph' | 'trace';
-type FindingFilter = 'all' | 'open' | 'accepted' | 'fixed' | 'high_plus' | 'unknown';
+type FindingFilter = 'main' | 'all' | 'high_plus' | 'open' | 'accepted' | 'fixed' | 'unknown';
 
-const SEVERITY_TEXT_CLASS: Record<string, string> = {
-  critical: 'text-rose-400',
-  high: 'text-orange-400',
-  medium: 'text-amber-300',
-  low: 'text-sky-300',
-  info: 'text-slate-400',
-};
+const TARGET_TYPE_OPTIONS: Array<{ value: ScanInputType | 'auto'; label: string }> = [
+  { value: 'auto', label: 'Anything' },
+  { value: 'email', label: 'Email' },
+  { value: 'username', label: 'Username' },
+  { value: 'phone', label: 'Phone' },
+  { value: 'domain', label: 'Website' },
+  { value: 'ip', label: 'Server IP' },
+];
+
+const EVERYDAY_SCENARIOS: Array<{
+  type: ScanInputType;
+  shortTitle: string;
+  title: string;
+  description: string;
+  example: string;
+  icon: typeof Mail;
+}> = [
+  {
+    type: 'email',
+    shortTitle: 'Friend’s email',
+    title: 'Check a friend’s (or your) email',
+    description: 'See if an email leaked in old hacks, shows public profile photos, or popped up on sketchy paste pages.',
+    example: 'me@example.com',
+    icon: Mail,
+  },
+  {
+    type: 'username',
+    shortTitle: 'Username',
+    title: 'See where a username shows up',
+    description: 'Find public accounts using that handle across 12+ social & community sites—plus old deleted pages.',
+    example: 'octocat',
+    icon: AtSign,
+  },
+  {
+    type: 'phone',
+    shortTitle: 'Phone number',
+    title: 'Look up an unknown phone number',
+    description: 'Check which country or region a number belongs to and where it is listed publicly on the web.',
+    example: '+14155552671',
+    icon: Phone,
+  },
+  {
+    type: 'domain',
+    shortTitle: 'Website link',
+    title: 'Peek behind any website link',
+    description: 'Preview what a site looks like, spot linked sister domains, and see older saved snapshots.',
+    example: 'example.com',
+    icon: Globe,
+  },
+];
 
 const TYPE_DESCRIPTIONS: Record<ScanInputType, string> = {
-  domain: 'Site preview, DNS, SPF/DMARC/DKIM/BIMI, DNSSEC, TLS SANs, HTTP headers, favicon hash, breach & Wayback leaks',
-  ip: 'PTR reverse DNS, RDAP/ASN ownership, geo, Shodan open ports & CVEs, and port 443 TLS SANs',
-  email: 'Gravatar avatar & public profile, breach & paste leak metadata, mail-domain DNS/BIMI logo & role check',
-  username: 'Public avatars, bios, links, 12 platforms & Wayback historical snapshots',
-  phone: 'E.164 country/region, open-web directory mentions & WhatsApp/Telegram pivots',
+  domain: 'Checks website preview, linked domains, past data leaks, and Time Machine snapshots',
+  ip: 'Checks internet company owner, city/region, and open connections',
+  email: 'Checks public profile photos, past data leaks, and sketchy paste-site mentions',
+  username: 'Checks 12+ social & community sites plus old saved pages',
+  phone: 'Checks country/area code and public web mentions',
 };
 
 export default function App() {
@@ -77,7 +145,7 @@ export default function App() {
   const [history, setHistory] = useState<ScanRecord[]>([]);
   const [aiConfig, setAiConfig] = useState<AiConfigView | null>(null);
   const [aiTools, setAiTools] = useState<OsintToolInfo[]>([]);
-  const [filter, setFilter] = useState<FindingFilter>('all');
+  const [filter, setFilter] = useState<FindingFilter>('main');
   const [searchText, setSearchText] = useState('');
   const [drafts, setDrafts] = useState<
     Record<string, { status: 'open' | 'accepted' | 'fixed'; riskNote: string }>
@@ -90,6 +158,7 @@ export default function App() {
   const [liveAi, setLiveAi] = useState<LiveAiState | null>(null);
   const [storageBackend, setStorageBackend] = useState<'sqlite' | 'postgres'>('sqlite');
   const abortRef = useRef<AbortController | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const detected = useMemo(
     () => tryDetectScanInput(query, forcedType === 'auto' ? undefined : forcedType),
@@ -104,6 +173,16 @@ export default function App() {
         .filter((l) => l.length > 0),
     [bulkText],
   );
+
+  const humanSummary = useMemo(
+    () => (active ? summarizeReportForHumans(active.report.findings) : null),
+    [active],
+  );
+
+  const mainCluesCount = useMemo(() => {
+    if (!active) return 0;
+    return active.report.findings.filter((f) => !describeFindingForHumans(f).isTechSetting).length;
+  }, [active]);
 
   const syncDrafts = useCallback((payload: ScanPayload) => {
     const next: Record<string, { status: 'open' | 'accepted' | 'fixed'; riskNote: string }> = {};
@@ -161,8 +240,12 @@ export default function App() {
     mode: 'passive' | 'ai' = 'passive',
     caseId?: string | null,
   ) {
+    if (!inputValue.trim()) {
+      setError('Drop in an email, @username, phone number, or website first so we know what to look up.');
+      return;
+    }
     if (mode === 'ai' && !aiConfig?.configured) {
-      setError('Add your OpenAI-compatible API URL and model below to run an AI scan.');
+      setError('Connect an AI provider in the AI Sidekick tab first if you want the AI to investigate automatically.');
       setNav('ai');
       return;
     }
@@ -226,21 +309,22 @@ export default function App() {
       setActiveDossier(payload.caseDossier ?? null);
       setQuery(payload.scan.inputValue);
       syncDrafts(payload);
-      setFilter('all');
+      const hasMain = payload.report.findings.some((f) => !describeFindingForHumans(f).isTechSetting);
+      setFilter(hasMain ? 'main' : 'all');
       setSearchText('');
       setNav('scanner');
       setResultTab('overview');
       if (caseId && payload.caseDossier && payload.caseDossier.report.targetsCount > 1) {
         setNotice(
-          `Added ${payload.scan.inputValue} to dossier "${payload.caseDossier.caseRecord.title}" (${payload.caseDossier.report.targetsCount} targets merged).`,
+          `Added ${payload.scan.inputValue} to "${payload.caseDossier.caseRecord.title}" (${payload.caseDossier.report.targetsCount} connected clues).`,
         );
       }
       await loadHistory();
     } catch (err) {
       if (controller.signal.aborted) {
-        setNotice('Investigation stopped.');
+        setNotice('Lookup stopped.');
       } else {
-        setError(err instanceof Error ? err.message : 'Scan failed.');
+        setError(err instanceof Error ? err.message : 'Lookup could not finish.');
       }
     } finally {
       abortRef.current = null;
@@ -251,19 +335,19 @@ export default function App() {
 
   async function executeBulkScan(mode: 'passive' | 'ai') {
     if (mode === 'ai' && !aiConfig?.configured) {
-      setError('Add your OpenAI-compatible API URL and model below to run AI bulk scans.');
+      setError('Connect an AI provider in the AI Sidekick tab first to run AI batch lookups.');
       setNav('ai');
       return;
     }
     const targets = bulkLines.slice(0, MAX_BULK_TARGETS);
     if (targets.length === 0) {
-      setError('Enter at least one domain, email, or username (one per line).');
+      setError('Enter at least one email, username, phone number, or website (one per line).');
       return;
     }
     setError(null);
     setNotice(
       bulkLines.length > MAX_BULK_TARGETS
-        ? `Running the first ${MAX_BULK_TARGETS} targets (limit per batch).`
+        ? `Checking the first ${MAX_BULK_TARGETS} items (batch limit).`
         : null,
     );
     setScanningMode(mode);
@@ -338,12 +422,13 @@ export default function App() {
       syncDrafts(payload);
       setQuery(payload.scan.inputValue);
       setForcedType(payload.scan.inputType);
-      setFilter('all');
+      const hasMain = payload.report.findings.some((f) => !describeFindingForHumans(f).isTechSetting);
+      setFilter(hasMain ? 'main' : 'all');
       setSearchText('');
       setNav('scanner');
       setResultTab(preferredTab ?? 'overview');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open scan.');
+      setError(err instanceof Error ? err.message : 'Could not open saved lookup.');
     }
   }
 
@@ -364,7 +449,7 @@ export default function App() {
       setNav('scanner');
       setResultTab('dossier');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open case dossier.');
+      setError(err instanceof Error ? err.message : 'Could not open linked investigation.');
     }
   }
 
@@ -380,7 +465,7 @@ export default function App() {
       }
       await loadHistory();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete case dossier.');
+      setError(err instanceof Error ? err.message : 'Could not delete saved story.');
     }
   }
 
@@ -394,7 +479,7 @@ export default function App() {
       }
       await loadHistory();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete scan.');
+      setError(err instanceof Error ? err.message : 'Could not delete lookup.');
     }
   }
 
@@ -415,9 +500,9 @@ export default function App() {
       setActive(refreshed);
       setActiveDossier(refreshed.caseDossier ?? null);
       syncDrafts(refreshed);
-      setNotice(`Saved triage for ${finding.type}.`);
+      setNotice(`Saved note for "${describeFindingForHumans(finding).title}".`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save triage update.');
+      setError(err instanceof Error ? err.message : 'Could not save update.');
     } finally {
       setSavingId(null);
     }
@@ -451,7 +536,7 @@ export default function App() {
       );
       downloadBlob(md, 'text/markdown;charset=utf-8', `${useDossier ? 'dossier' : 'exposure'}-${base}.md`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Export failed.');
+      setError(err instanceof Error ? err.message : 'Could not download summary.');
     } finally {
       setExporting(false);
     }
@@ -473,7 +558,7 @@ export default function App() {
       );
       downloadBlob(jsonText, 'application/json;charset=utf-8', `${useDossier ? 'dossier' : 'exposure'}-${base}.json`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'JSON export failed.');
+      setError(err instanceof Error ? err.message : 'Could not download full file.');
     } finally {
       setExporting(false);
     }
@@ -495,7 +580,7 @@ export default function App() {
       );
       downloadBlob(htmlText, 'text/html;charset=utf-8', `${useDossier ? 'dossier' : 'exposure'}-${base}.html`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'HTML export failed.');
+      setError(err instanceof Error ? err.message : 'Could not download web page report.');
     } finally {
       setExporting(false);
     }
@@ -535,267 +620,344 @@ export default function App() {
   const filteredFindings = useMemo(() => {
     const all = active?.report.findings ?? [];
     const q = searchText.trim().toLowerCase();
-    return all.filter((f) => {
-      if (filter === 'high_plus' && f.severity !== 'critical' && f.severity !== 'high') return false;
-      if (filter === 'open' && f.status !== 'open') return false;
-      if (filter === 'accepted' && f.status !== 'accepted') return false;
-      if (filter === 'fixed' && f.status !== 'fixed') return false;
-      if (filter === 'unknown' && f.status !== 'unknown') return false;
-      if (q) {
-        const hay = `${f.type} ${f.value} ${f.source} ${f.platform ?? ''} ${f.riskNote ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    return all
+      .filter((f) => {
+        const human = describeFindingForHumans(f);
+        if (filter === 'main' && human.isTechSetting) return false;
+        if (filter === 'high_plus' && f.severity !== 'critical' && f.severity !== 'high') return false;
+        if (filter === 'open' && f.status !== 'open') return false;
+        if (filter === 'accepted' && f.status !== 'accepted') return false;
+        if (filter === 'fixed' && f.status !== 'fixed') return false;
+        if (filter === 'unknown' && f.status !== 'unknown') return false;
+        if (q) {
+          const hay = `${human.title} ${human.category} ${human.plainSummary} ${f.type} ${f.value} ${f.source} ${f.platform ?? ''} ${f.riskNote ?? ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const aTech = describeFindingForHumans(a).isTechSetting ? 1 : 0;
+        const bTech = describeFindingForHumans(b).isTechSetting ? 1 : 0;
+        if (aTech !== bTech) return aTech - bTech;
+        return a.rank - b.rank;
+      });
   }, [active, filter, searchText]);
 
   return (
-    <div className="min-h-screen bg-[#0b0f17] text-slate-100">
-      <header className="no-print border-b border-slate-800/90 bg-[#0b0f17]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+    <div className="min-h-screen bg-[var(--color-background)] text-[var(--color-foreground)]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-xl focus:px-4 focus:py-2 focus:bg-indigo-700 focus:text-white focus:text-xs focus:font-semibold"
+      >
+        Skip to main content
+      </a>
+
+      <header className="no-print border-b border-[var(--color-border)] bg-white">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
-            onClick={() => setNav('scanner')}
-            className="text-base font-semibold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setNav('scanner');
+              setActive(null);
+              setActiveDossier(null);
+            }}
+            className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer py-1"
           >
             Exposure Audit
           </button>
 
-          <nav aria-label="Primary" className="flex items-center gap-4 sm:gap-6 text-sm font-medium">
+          <nav
+            aria-label="Primary"
+            className="hidden sm:flex items-center justify-center gap-7 text-sm font-medium"
+          >
             <button
               type="button"
+              aria-current={nav === 'scanner' ? 'page' : undefined}
               onClick={() => setNav('scanner')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'scanner'
-                  ? 'border-emerald-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-indigo-700 text-indigo-800 font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              Scanner
+              Lookup
             </button>
             <button
               type="button"
+              aria-current={nav === 'wayback' ? 'page' : undefined}
               onClick={() => setNav('wayback')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'wayback'
-                  ? 'border-emerald-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-indigo-700 text-indigo-800 font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              Wayback
+              Time Machine
             </button>
             <button
               type="button"
+              aria-current={nav === 'ai' ? 'page' : undefined}
               onClick={() => {
                 setNav('ai');
                 loadAiMeta();
               }}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'ai'
-                  ? 'border-emerald-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-indigo-700 text-indigo-800 font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              AI
+              AI Sidekick
             </button>
             <button
               type="button"
+              aria-current={nav === 'history' ? 'page' : undefined}
               onClick={() => {
                 setNav('history');
                 loadHistory();
               }}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'history'
-                  ? 'border-emerald-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
+                  ? 'border-indigo-700 text-indigo-800 font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              History
+              My History
             </button>
           </nav>
 
-          <div className="shrink-0 flex items-center gap-2">
-            <button
-              type="button"
-              disabled={!active}
-              onClick={handlePrintPdf}
-              className="px-3 py-2 text-xs font-medium border border-slate-700 hover:border-emerald-500 disabled:border-slate-800 disabled:text-slate-600 text-slate-200 hover:text-emerald-300 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-            >
-              <Printer className="h-3.5 w-3.5" />
-              Print / PDF
-            </button>
-            <button
-              type="button"
-              disabled={!active || exporting}
-              onClick={handleExportMarkdown}
-              className="px-4 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-            >
-              <Download className="h-3.5 w-3.5" />
-              {exporting ? 'Exporting…' : 'Export report'}
-            </button>
+          <div className="shrink-0">
+            {active ? (
+              <button
+                type="button"
+                onClick={handlePrintPdf}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                Save PDF
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setNav('scanner');
+                  requestAnimationFrame(() => inputRef.current?.focus());
+                }}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                Look Up
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      <main className="no-print max-w-6xl mx-auto px-6 py-10 space-y-8">
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="no-print max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-24 sm:py-10 space-y-6 sm:space-y-8 focus:outline-none"
+      >
         {nav === 'scanner' && (
           <>
-            <section className="space-y-4">
-              <div className="space-y-1.5">
-                <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-100">
-                  Public OSINT lookup
-                </h1>
-                <p className="text-sm text-slate-400 max-w-3xl">
-                  Enter a domain, public IP, email, username, or phone number to correlate public infrastructure, breaches, images, and linked targets in a unified case dossier.
-                </p>
-              </div>
+            <section
+              className={`rounded-2xl sm:rounded-3xl border border-[var(--color-border)] bg-white ${
+                active && !bulkMode ? 'p-3 sm:p-5 sm:space-y-3' : 'p-4 sm:p-10 space-y-4 sm:space-y-6'
+              }`}
+            >
+              {(!active || bulkMode) && (
+                <div className="space-y-2 max-w-3xl">
+                  <h1 className="text-2xl sm:text-5xl font-bold tracking-tight text-slate-900 text-balance">
+                    See what&apos;s out there about someone — in seconds.
+                  </h1>
+                  <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
+                    <span className="sm:hidden">
+                      Check a friend&apos;s email for leaks, trace a username, or peek behind any website.
+                    </span>
+                    <span className="hidden sm:inline">
+                      Check a friend&apos;s email for old data leaks, see if a username pops up on sketchy sites, look up a random phone number, or see what strangers can find about you.
+                    </span>
+                  </p>
+                </div>
+              )}
 
-              <form onSubmit={handleSubmit} className="pt-2 space-y-2.5">
+              <form onSubmit={handleSubmit} className={active && !bulkMode ? 'sm:space-y-2.5' : 'space-y-3 sm:space-y-4'} noValidate>
                 {!bulkMode ? (
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <div className="relative flex-1">
-                      <Search className="h-4 w-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        aria-label="Domain, IP, email, username, or phone"
-                        value={query}
-                        onChange={(e) => setQuery(e.target.value)}
-                        placeholder="example.com, 8.8.8.8, you@example.com, handle, or +14155552671"
-                        autoFocus
-                        className="w-full h-11 pl-10 pr-4 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm font-mono text-slate-100 placeholder:text-slate-500"
-                      />
+                  <>
+                    <div className={active ? 'flex items-center gap-2' : 'flex flex-col sm:flex-row gap-2.5'}>
+                      <div className="relative flex-1 min-w-0">
+                        <Search
+                          className="h-4 w-4 text-slate-400 absolute left-3.5 sm:left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                        <input
+                          ref={inputRef}
+                          id="scan-target-input"
+                          type="text"
+                          aria-label="Enter an email, username, phone number, or website"
+                          aria-invalid={Boolean(error)}
+                          value={query}
+                          onChange={(e) => {
+                            setQuery(e.target.value);
+                            if (error) setError(null);
+                          }}
+                          placeholder={FRIENDLY_TARGET_PLACEHOLDERS[forcedType]}
+                          autoFocus={!active}
+                          className="w-full h-11 sm:h-12 pl-10 sm:pl-11 pr-3.5 sm:pr-4 rounded-xl sm:rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-sm text-slate-900 placeholder:text-slate-500"
+                        />
+                      </div>
+
+                      <div className={active ? 'flex items-center gap-2 shrink-0' : 'flex items-center gap-2 sm:contents'}>
+                        <select
+                          aria-label="What are you checking?"
+                          value={forcedType}
+                          onChange={(e) => setForcedType(e.target.value as ScanInputType | 'auto')}
+                          className={`${
+                            active ? 'hidden sm:block' : 'w-28 sm:w-auto'
+                          } h-11 sm:h-12 px-3 sm:px-3.5 rounded-xl sm:rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer`}
+                        >
+                          {TARGET_TYPE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="submit"
+                          disabled={scanning}
+                          className={`${
+                            active ? 'px-4 sm:px-6' : 'flex-1 sm:flex-none px-5 sm:px-6'
+                          } h-11 sm:h-12 rounded-xl sm:rounded-2xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed`}
+                        >
+                          {scanning && scanningMode === 'passive'
+                            ? 'Checking…'
+                            : active
+                              ? 'Search'
+                              : 'Look It Up'}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={scanning}
+                        onClick={() =>
+                          executeScan(query, forcedType === 'auto' ? undefined : forcedType, 'ai')
+                        }
+                        className={`${
+                          aiConfig?.configured ? 'inline-flex' : 'hidden sm:inline-flex'
+                        } h-11 sm:h-12 px-5 rounded-xl sm:rounded-2xl bg-white hover:bg-indigo-50/70 border border-[var(--color-border)] hover:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-400 text-slate-800 text-sm font-semibold transition-colors items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed`}
+                      >
+                        <Sparkles className="h-4 w-4 text-indigo-700" aria-hidden="true" />
+                        {scanning && scanningMode === 'ai' ? 'Digging…' : 'Ask AI Sidekick'}
+                      </button>
                     </div>
-
-                    <select
-                      aria-label="Input type override"
-                      value={forcedType}
-                      onChange={(e) => setForcedType(e.target.value as ScanInputType | 'auto')}
-                      className="h-11 px-3 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-medium text-slate-200 shrink-0"
-                    >
-                      <option value="auto">Auto-detect</option>
-                      <option value="domain">Domain</option>
-                      <option value="ip">Public IP</option>
-                      <option value="email">Email</option>
-                      <option value="username">Username</option>
-                      <option value="phone">Phone</option>
-                    </select>
-
-                    <button
-                      type="button"
-                      onClick={() => setBulkMode(true)}
-                      className="h-11 px-3 bg-slate-900 border border-slate-700 hover:border-slate-500 text-xs font-medium text-slate-300 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <List className="h-3.5 w-3.5" />
-                      Bulk
-                    </button>
-
-                    <button
-                      type="submit"
-                      disabled={scanning || !query.trim()}
-                      className="h-11 px-5 bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:bg-slate-900 disabled:text-slate-600 text-slate-100 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      {scanning && scanningMode === 'passive' ? 'Scanning…' : 'Scan'}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={scanning || !query.trim()}
-                      onClick={() =>
-                        executeScan(query, forcedType === 'auto' ? undefined : forcedType, 'ai')
-                      }
-                      className="h-11 px-5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      {scanning && scanningMode === 'ai' ? 'Investigating…' : 'AI Scan'}
-                    </button>
-                  </div>
+                  </>
                 ) : (
-                  <div className="space-y-2.5">
+                  <div className="space-y-3">
                     <textarea
-                      aria-label="Bulk scan targets"
+                      aria-label="Enter multiple emails, usernames, or websites, one per line"
                       rows={4}
                       value={bulkText}
                       onChange={(e) => setBulkText(e.target.value)}
-                      placeholder={'example.com\noctocat\ninfo@example.com'}
-                      className="w-full p-3.5 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-500"
+                      placeholder={'friend@example.com\noctocat\nexample.com'}
+                      className="w-full p-4 rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-sm font-mono text-slate-900 placeholder:text-slate-500"
                     />
-                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
                       <button
                         type="button"
                         onClick={() => setBulkMode(false)}
-                        className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                        className="min-h-[36px] text-xs font-semibold text-indigo-700 hover:text-indigo-800 cursor-pointer"
                       >
-                        Back to single input
+                        ← Back to single search box
                       </button>
-                      <div className="flex items-center gap-2.5">
-                        <span className="text-xs font-mono text-slate-500 tabular-nums">
-                          {Math.min(bulkLines.length, MAX_BULK_TARGETS)} / {MAX_BULK_TARGETS} targets
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="text-xs text-slate-600 tabular-nums">
+                          {Math.min(bulkLines.length, MAX_BULK_TARGETS)} / {MAX_BULK_TARGETS} items
                         </span>
                         <button
                           type="submit"
-                          disabled={scanning || bulkLines.length === 0}
-                          className="h-9 px-4 bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:text-slate-600 text-slate-100 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
+                          disabled={scanning}
+                          className="min-h-[40px] px-5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-semibold cursor-pointer disabled:cursor-not-allowed transition-colors"
                         >
-                          Bulk Scan
+                          Look Up All
                         </button>
                         <button
                           type="button"
-                          disabled={scanning || bulkLines.length === 0}
+                          disabled={scanning}
                           onClick={() => executeBulkScan('ai')}
-                          className="h-9 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                          className="min-h-[40px] px-4 rounded-xl border border-[var(--color-border)] bg-white hover:border-indigo-600 disabled:text-slate-400 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors"
                         >
-                          <Sparkles className="h-3.5 w-3.5" />
-                          Bulk AI Scan
+                          <Sparkles className="h-3.5 w-3.5 text-indigo-700" aria-hidden="true" />
+                          Ask AI on All
                         </button>
                       </div>
                     </div>
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-start justify-between gap-3 text-xs text-slate-400">
-                  <div className="space-y-0.5">
+                <div
+                  className={`${
+                    active && !bulkMode ? 'hidden sm:flex' : 'flex'
+                  } flex-wrap items-center justify-between gap-2.5 sm:gap-3 pt-1 text-xs text-slate-600`}
+                >
+                  <div className="space-y-1">
                     <div>
                       {bulkMode ? (
-                        <span>Enter one domain, email, or username per line (max {MAX_BULK_TARGETS} per batch).</span>
+                        <span>Put one email, username, phone, or website on each line (up to {MAX_BULK_TARGETS}).</span>
                       ) : detected ? (
                         <span>
-                          Detected <span className="font-mono text-slate-200">{detected.type}</span>
-                          <span aria-hidden="true"> · </span>
-                          {TYPE_DESCRIPTIONS[detected.type]}
+                          Looks like a <strong className="text-slate-900">{friendlyTargetTypeLabel(detected.type)}</strong>
+                          <span className="hidden sm:inline">
+                            <span aria-hidden="true"> · </span>
+                            {TYPE_DESCRIPTIONS[detected.type]}
+                          </span>
                         </span>
                       ) : (
-                        <span>Auto-detects domains, public IPs, emails, usernames, and phone numbers. No login required.</span>
+                        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span className="hidden sm:inline">Auto-detects what you type · Public info only ·</span>
+                          <span className="sm:hidden">Public info only ·</span>
+                          <button
+                            type="button"
+                            onClick={() => setBulkMode(true)}
+                            className="inline-flex items-center gap-1 font-semibold text-indigo-700 hover:text-indigo-800 cursor-pointer"
+                          >
+                            <List className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span className="underline underline-offset-2">Check several at once</span>
+                          </button>
+                        </span>
                       )}
                     </div>
-                    <div className="text-[11px] font-mono text-slate-500">
+                    <div className="hidden sm:block">
                       {aiConfig?.configured ? (
-                        <span>
-                          AI ready: <span className="text-emerald-400">{aiConfig.model}</span> · {aiConfig.toolCount} OSINT tools
+                        <span className="text-slate-600">
+                          AI Sidekick connected (<span className="font-semibold text-indigo-800">{aiConfig.model}</span>)
                         </span>
                       ) : (
                         <button
                           type="button"
                           onClick={() => setNav('ai')}
-                          className="text-left text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer"
+                          className="text-left text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer"
                         >
-                          Configure OpenAI-compatible API in AI tab to enable autonomous AI Scan ({aiTools.length || 28} tools ready)
+                          Want the AI Sidekick to investigate and explain clues automatically? Connect it in the AI Sidekick tab.
                         </button>
                       )}
                     </div>
                   </div>
 
                   {!bulkMode && (
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="text-slate-500">Try:</span>
-                      {['example.com', '8.8.8.8', 'octocat', 'info@example.com'].map((sample) => (
+                    <div className="hidden sm:flex flex-wrap items-center gap-2">
+                      <span className="text-slate-500">Try an example:</span>
+                      {['me@example.com', 'octocat', 'example.com', '+14155552671'].map((sample) => (
                         <button
                           key={sample}
                           type="button"
                           onClick={() => {
                             setQuery(sample);
                             setForcedType('auto');
+                            if (error) setError(null);
                           }}
-                          className="font-mono text-slate-300 hover:text-emerald-400 transition-colors cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-[#f5f6fb] hover:bg-indigo-50 font-mono text-slate-800 hover:text-indigo-800 transition-colors cursor-pointer"
                         >
                           {sample}
                         </button>
@@ -809,7 +971,7 @@ export default function App() {
             {error && (
               <div
                 role="alert"
-                className="border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-xs text-rose-200"
+                className="rounded-2xl border border-rose-200 bg-rose-50 px-5 py-3.5 text-sm text-rose-900"
               >
                 {error}
               </div>
@@ -818,59 +980,66 @@ export default function App() {
             {notice && (
               <div
                 role="status"
-                className="border border-emerald-500/40 bg-emerald-950/30 px-4 py-3 text-xs text-emerald-200"
+                className="rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-3.5 text-sm text-emerald-900"
               >
                 {notice}
               </div>
             )}
 
             {bulkResults.length > 0 && (
-              <section className="border border-slate-800 bg-slate-900/50 overflow-x-auto">
-                <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between text-xs">
-                  <span className="font-medium text-slate-200">
-                    Bulk batch ({bulkResults.filter((r) => r.status === 'completed').length}/{bulkResults.length} completed)
+              <section className="rounded-2xl border border-[var(--color-border)] bg-white overflow-x-auto">
+                <div className="px-5 py-3.5 border-b border-[var(--color-border)] flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-900">
+                    Batch lookup ({bulkResults.filter((r) => r.status === 'completed').length} of {bulkResults.length} finished)
                   </span>
                   {!scanning && (
                     <button
                       type="button"
                       onClick={() => setBulkResults([])}
-                      className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                      className="text-slate-600 hover:text-slate-900 font-medium cursor-pointer"
                     >
-                      Dismiss
+                      Hide list
                     </button>
                   )}
                 </div>
                 <table className="w-full text-left text-xs">
-                  <tbody className="divide-y divide-slate-800/80">
+                  <tbody className="divide-y divide-slate-100">
                     {bulkResults.map((row) => (
                       <tr key={row.input}>
-                        <td className="px-4 py-2.5 font-mono text-slate-100">{row.input}</td>
-                        <td className="px-4 py-2.5 font-mono text-slate-400">{row.mode}</td>
+                        <td className="px-5 py-3 font-mono font-medium text-slate-900">{row.input}</td>
+                        <td className="px-4 py-3 text-slate-600">
+                          {row.mode === 'ai' ? 'AI Sidekick' : 'Quick check'}
+                        </td>
                         <td
-                          className={`px-4 py-2.5 font-mono ${
+                          className={`px-4 py-3 font-medium ${
                             row.status === 'completed'
-                              ? 'text-emerald-400'
+                              ? 'text-emerald-700'
                               : row.status === 'failed'
-                                ? 'text-rose-400'
+                                ? 'text-rose-700'
                                 : row.status === 'running'
-                                  ? 'text-amber-300'
+                                  ? 'text-amber-700'
                                   : 'text-slate-500'
                           }`}
                         >
-                          {row.status}
-                          {row.error ? ` (${row.error})` : ''}
+                          {row.status === 'completed'
+                            ? 'Done'
+                            : row.status === 'failed'
+                              ? `Issue (${row.error ?? 'failed'})`
+                              : row.status === 'running'
+                                ? 'Checking…'
+                                : 'Waiting'}
                         </td>
-                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-300">
-                          {row.findingsCount !== undefined ? `${row.findingsCount} findings` : '—'}
+                        <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                          {row.findingsCount !== undefined ? `${row.findingsCount} clues found` : '—'}
                         </td>
-                        <td className="px-4 py-2.5 text-right">
+                        <td className="px-5 py-3 text-right">
                           {row.scanId && (
                             <button
                               type="button"
                               onClick={() => handleOpenScan(row.scanId!)}
-                              className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                              className="text-indigo-700 hover:text-indigo-800 font-semibold cursor-pointer"
                             >
-                              Open
+                              Open story
                             </button>
                           )}
                         </td>
@@ -882,42 +1051,43 @@ export default function App() {
             )}
 
             {scanning && liveAi && (
-              <section className="border border-slate-800 bg-slate-900/50 p-5 space-y-3">
+              <section className="rounded-2xl border border-[var(--color-border)] bg-white p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <div className="text-sm font-medium text-slate-100">
-                      AI investigating <span className="font-mono text-emerald-300">{query.trim()}</span>
+                  <div className="space-y-1">
+                    <div className="text-base font-semibold text-slate-900">
+                      AI Sidekick is checking <span className="font-mono text-indigo-700">{query.trim()}</span>
                     </div>
-                    <div className="text-xs font-mono text-slate-400 tabular-nums">
-                      Step {liveAi.step || 1} / {liveAi.maxSteps} ·{' '}
+                    <div className="text-xs text-slate-600 tabular-nums">
+                      Step {liveAi.step || 1} of {liveAi.maxSteps} ·{' '}
                       {liveAi.phase === 'tool' && liveAi.activeTool
-                        ? `Running ${liveAi.activeTool}…`
-                        : 'Thinking…'}{' '}
-                      · {liveAi.trace.length} tool call{liveAi.trace.length === 1 ? '' : 's'} ·{' '}
-                      {liveAi.findingsCount} finding{liveAi.findingsCount === 1 ? '' : 's'} recorded
+                        ? `Checking ${liveAi.activeTool.replaceAll('_', ' ')}…`
+                        : 'Connecting clues…'}{' '}
+                      · {liveAi.trace.length} check{liveAi.trace.length === 1 ? '' : 's'} done ·{' '}
+                      {liveAi.findingsCount} clue{liveAi.findingsCount === 1 ? '' : 's'} spotted
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={stopActiveScan}
-                    className="px-3 py-1.5 text-xs font-medium border border-rose-500/40 hover:border-rose-400 text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                   >
-                    <Square className="h-3 w-3" />
+                    <Square className="h-3 w-3" aria-hidden="true" />
                     Stop
                   </button>
                 </div>
 
                 {liveAi.trace.length > 0 && (
-                  <div className="border-t border-slate-800 pt-3 space-y-1.5 max-h-56 overflow-y-auto font-mono text-[11px]">
+                  <div className="border-t border-slate-200 pt-3 space-y-2 max-h-56 overflow-y-auto text-xs">
                     {liveAi.trace.map((entry, idx) => (
                       <div key={`${entry.step}-${entry.tool}-${idx}`} className="flex items-baseline gap-3">
-                        <span className="text-slate-500 tabular-nums w-12 shrink-0">step {entry.step}</span>
-                        <span className="text-emerald-300 shrink-0">{entry.tool}</span>
-                        <span className="text-slate-400 truncate flex-1">{entry.summary}</span>
-                        <span className={entry.ok ? 'text-emerald-400' : 'text-amber-300'}>
-                          {entry.ok ? 'ok' : 'warn'}
+                        <span className="text-slate-500 tabular-nums w-14 shrink-0">Step {entry.step}</span>
+                        <span className="font-medium text-indigo-800 shrink-0">
+                          {entry.tool.replaceAll('_', ' ')}
                         </span>
-                        <span className="text-slate-500 tabular-nums shrink-0">{entry.durationMs}ms</span>
+                        <span className="text-slate-600 truncate flex-1">{entry.summary}</span>
+                        <span className={entry.ok ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                          {entry.ok ? 'Done' : 'Partial'}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -926,67 +1096,166 @@ export default function App() {
             )}
 
             {scanning && !liveAi && bulkResults.length === 0 && (
-              <div className="border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-300">
-                Running passive checks and saving results to {storageBackend === 'postgres' ? 'PostgreSQL' : 'SQLite'}…
+              <div className="rounded-2xl border border-[var(--color-border)] bg-white p-8 text-center text-sm text-slate-700">
+                Checking public profiles, data leaks, and web archives…
               </div>
             )}
 
-            {!scanning && active && (
-              <section className="space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-4 border-y border-slate-800 py-4">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-baseline gap-2.5">
-                      <h2 className="text-lg font-semibold font-mono text-slate-100">
-                        {active.scan.inputValue}
-                      </h2>
-                      <span className="text-xs font-mono text-slate-400">
-                        {active.scan.inputType}
+            {!scanning && !active && (
+              <section aria-label="Popular things you can look up" className="space-y-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900">What do you want to check?</h2>
+                  <span className="hidden sm:inline text-xs text-slate-600">
+                    Pick one to set up the search bar, or type anything above
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                  {EVERYDAY_SCENARIOS.map((item) => {
+                    const Icon = item.icon;
+                    const isPicked = forcedType === item.type;
+                    return (
+                      <button
+                        key={item.type}
+                        type="button"
+                        onClick={() => {
+                          setForcedType(item.type);
+                          setBulkMode(false);
+                          setError(null);
+                          requestAnimationFrame(() => inputRef.current?.focus());
+                        }}
+                        className={`text-left rounded-2xl border p-3.5 sm:p-5 flex flex-col gap-2 sm:gap-2.5 transition-all cursor-pointer ${
+                          isPicked
+                            ? 'border-indigo-600 bg-indigo-50/40 ring-2 ring-indigo-600/15'
+                            : 'border-[var(--color-border)] bg-white hover:border-indigo-400 hover:bg-slate-50/60'
+                        }`}
+                      >
+                        <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center shrink-0">
+                          <Icon className="h-4 w-4" aria-hidden="true" />
+                        </div>
+                        <div className="text-sm font-bold text-slate-900">
+                          <span className="sm:hidden">{item.shortTitle}</span>
+                          <span className="hidden sm:inline">{item.title}</span>
+                        </div>
+                        <p className="hidden sm:block text-xs text-slate-600 leading-relaxed flex-1">
+                          {item.description}
+                        </p>
+                        <div className="text-[11px] sm:text-xs font-mono text-indigo-700 sm:pt-1 mt-auto truncate">
+                          e.g. {item.example}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {!scanning && active && humanSummary && (
+              <section className="space-y-4 sm:space-y-6">
+                <div className="rounded-2xl sm:rounded-3xl border border-[var(--color-border)] bg-white p-4 sm:p-6 space-y-4 sm:space-y-5">
+                  <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3 sm:gap-4">
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-indigo-700">
+                        {friendlyTargetTypeLabel(active.scan.inputType)} lookup
                         <span aria-hidden="true"> · </span>
-                        {active.scan.mode === 'ai' ? (
-                          <span className="text-emerald-400">ai ({active.ai?.model ?? 'agent'})</span>
-                        ) : (
-                          <span>passive</span>
-                        )}
-                        <span aria-hidden="true"> · </span>
-                        {new Date(active.scan.startedAt).toLocaleString()}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-400 font-mono tabular-nums">
-                      {active.report.findingsCount} findings
-                      <span aria-hidden="true"> · </span>
-                      <span className="text-rose-400">{active.report.counts.critical} critical</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="text-orange-400">{active.report.counts.high} high</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="text-amber-300">{active.report.counts.medium} medium</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="text-sky-300">{active.report.counts.low} low</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{active.report.counts.info} info</span>
-                      {active.scan.summary && active.scan.summary.persistedCount + active.scan.summary.resolvedCount > 0 && (
-                        <>
+                        {active.scan.mode === 'ai' ? `AI Sidekick (${active.ai?.model ?? 'assistant'})` : 'Quick check'}
+                        <span className="hidden sm:inline">
                           <span aria-hidden="true"> · </span>
-                          <span className="text-emerald-300">
-                            {active.scan.summary.newCount} new, {active.scan.summary.resolvedCount} resolved
-                          </span>
-                        </>
-                      )}
-                    </p>
+                          {new Date(active.scan.startedAt).toLocaleString()}
+                        </span>
+                      </div>
+                      <h2 className="text-xl sm:text-2xl font-bold text-slate-900 wrap-anywhere">
+                        <span className="font-mono">{active.scan.inputValue}</span>
+                      </h2>
+                      <p className="text-xs sm:text-sm text-slate-700">
+                        <strong className="font-semibold text-slate-900">{humanSummary.headline}.</strong>{' '}
+                        <span className="hidden sm:inline">{humanSummary.subtitle}</span>
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={exporting}
+                        onClick={handleExportMarkdown}
+                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--color-border)] bg-white hover:border-indigo-600 text-slate-700 hover:text-indigo-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-slate-400 transition-colors"
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="sm:hidden">Summary</span>
+                        <span className="hidden sm:inline">Save Summary</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exporting}
+                        onClick={handleExportJson}
+                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--color-border)] bg-white hover:border-indigo-600 text-slate-700 hover:text-indigo-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-slate-400 transition-colors"
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Full File</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanning}
+                        onClick={() =>
+                          executeScan(
+                            active.scan.inputValue,
+                            active.scan.inputType,
+                            active.scan.mode,
+                            activeDossier?.caseRecord.id ?? active.scan.caseId,
+                          )
+                        }
+                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-[#f5f6fb] hover:bg-slate-200/80 text-slate-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="sm:hidden">Refresh</span>
+                        <span className="hidden sm:inline">Check Again</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3">
-                    <div className="flex flex-wrap items-center p-0.5 bg-slate-900 border border-slate-800">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 pt-2 border-t border-slate-100">
+                    <div className="rounded-2xl bg-rose-50/80 border border-rose-200/80 px-3.5 sm:px-4 py-2.5 sm:py-3">
+                      <div className="text-xs font-semibold text-rose-800">Watch out</div>
+                      <div className="text-xl sm:text-2xl font-bold text-rose-900 tabular-nums mt-0.5">
+                        {humanSummary.needsAttention}
+                      </div>
+                    </div>
+                    <div className="rounded-2xl bg-amber-50/80 border border-amber-200/80 px-3.5 sm:px-4 py-2.5 sm:py-3">
+                      <div className="text-xs font-semibold text-amber-800">Worth a peek</div>
+                      <div className="text-xl sm:text-2xl font-bold text-amber-900 tabular-nums mt-0.5">
+                        {humanSummary.worthChecking}
+                      </div>
+                    </div>
+                    <div className="rounded-2xl bg-emerald-50/80 border border-emerald-200/80 px-3.5 sm:px-4 py-2.5 sm:py-3">
+                      <div className="text-xs font-semibold text-emerald-800">Sorted out</div>
+                      <div className="text-xl sm:text-2xl font-bold text-emerald-900 tabular-nums mt-0.5">
+                        {humanSummary.handled}
+                      </div>
+                    </div>
+                    <div className="rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] px-3.5 sm:px-4 py-2.5 sm:py-3">
+                      <div className="text-xs font-semibold text-slate-600">Total clues</div>
+                      <div className="text-xl sm:text-2xl font-bold text-slate-900 tabular-nums mt-0.5">
+                        {humanSummary.total}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-1 overflow-x-auto -mx-1 px-1">
+                    <div
+                      role="tablist"
+                      aria-label="Result sections"
+                      className="inline-flex flex-nowrap sm:flex-wrap items-center gap-1 p-1 rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)]"
+                    >
                       {(
                         [
-                          ['overview', 'Overview'],
+                          ['overview', 'Highlights'],
                           ...(activeDossier
-                            ? ([['dossier', `Dossier (${activeDossier.report.targetsCount})`]] as const)
+                            ? ([['dossier', `Connected Clues (${activeDossier.report.targetsCount})`]] as const)
                             : []),
                           ...(active.scan.inputType === 'domain' || active.scan.inputType === 'username'
                             ? ([
                                 [
                                   'wayback',
-                                  `Wayback (${
+                                  `Time Machine (${
                                     active.report.findings.filter(
                                       (f) => f.type === 'wayback_leaked_file' || f.type === 'wayback_archived_page',
                                     ).length
@@ -994,64 +1263,47 @@ export default function App() {
                                 ],
                               ] as const)
                             : []),
-                          ['findings', `All findings (${active.report.findingsCount})`],
-                          ['graph', activeDossier && activeDossier.scans.length > 1 ? `Graph (${activeDossier.report.targetsCount} targets)` : 'Graph'],
-                          ...(active.ai ? ([['trace', `Tool trace (${active.ai.toolTrace.length})`]] as const) : []),
+                          ['findings', `All Clues (${active.report.findingsCount})`],
+                          [
+                            'graph',
+                            activeDossier && activeDossier.scans.length > 1
+                              ? `Clue Map (${activeDossier.report.targetsCount})`
+                              : 'Clue Map',
+                          ],
+                          ...(active.ai ? ([['trace', `AI Notes (${active.ai.toolTrace.length})`]] as const) : []),
                         ] as ReadonlyArray<readonly [ResultTab, string]>
                       ).map(([id, label]) => (
                         <button
                           key={id}
                           type="button"
+                          role="tab"
+                          aria-selected={resultTab === id}
                           onClick={() => setResultTab(id)}
-                          className={`px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                          className={`min-h-[36px] px-3 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                             resultTab === id
-                              ? 'bg-slate-800 text-slate-100'
-                              : 'text-slate-400 hover:text-slate-200'
+                              ? 'bg-white text-slate-900 font-semibold shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
                           }`}
                         >
                           {label}
                         </button>
                       ))}
                     </div>
-
-                    <button
-                      type="button"
-                      disabled={exporting}
-                      onClick={handleExportJson}
-                      className="px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-emerald-500 text-slate-200 hover:text-emerald-300 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-slate-500"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      JSON
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={scanning}
-                      onClick={() =>
-                        executeScan(
-                          active.scan.inputValue,
-                          active.scan.inputType,
-                          active.scan.mode,
-                          activeDossier?.caseRecord.id ?? active.scan.caseId,
-                        )
-                      }
-                      className="px-3 py-1.5 text-xs font-medium border border-slate-700 hover:border-slate-500 text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      Rescan
-                    </button>
                   </div>
                 </div>
 
                 {active.ai && (
-                  <div className="border border-slate-800 bg-slate-900/50 p-5 space-y-1.5">
+                  <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-6 space-y-2">
                     <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                      <span className="font-medium text-emerald-300">AI investigation summary</span>
-                      <span className="font-mono text-slate-500">
-                        {active.ai.model} · {active.ai.steps} step{active.ai.steps === 1 ? '' : 's'} · {active.ai.toolTrace.length} tool call{active.ai.toolTrace.length === 1 ? '' : 's'}
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-900">
+                        <Sparkles className="h-3.5 w-3.5 text-indigo-700" aria-hidden="true" />
+                        What AI Sidekick found
+                      </span>
+                      <span className="text-slate-600 tabular-nums">
+                        {active.ai.model} · {active.ai.steps} step{active.ai.steps === 1 ? '' : 's'}
                       </span>
                     </div>
-                    <p className="text-sm text-slate-200 leading-relaxed whitespace-pre-wrap">
+                    <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap wrap-anywhere">
                       {active.ai.summary}
                     </p>
                   </div>
@@ -1133,178 +1385,210 @@ export default function App() {
                   )}
 
                 {resultTab === 'findings' && (
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-1 p-0.5 bg-slate-900 border border-slate-800">
-                        {(
-                          [
-                            ['all', 'All'],
-                            ['open', 'Open'],
-                            ['high_plus', 'High+'],
-                            ['accepted', 'Accepted'],
-                            ['fixed', 'Fixed'],
-                            ['unknown', 'Unknown'],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            onClick={() => setFilter(key)}
-                            className={`px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                              filter === key
-                                ? 'bg-slate-800 text-slate-100'
-                                : 'text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
+                  <div className="space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+                      <div className="overflow-x-auto -mx-1 px-1">
+                        <div
+                          role="group"
+                          aria-label="Filter clues"
+                          className="inline-flex flex-nowrap sm:flex-wrap items-center gap-1 p-1 rounded-2xl bg-[#eef0f7] border border-[var(--color-border)]"
+                        >
+                          {(
+                            [
+                              ['main', `Main clues (${mainCluesCount})`],
+                              ['all', `Everything (${active.report.findingsCount})`],
+                              ['high_plus', 'Watch out'],
+                              ['open', 'To check'],
+                              ['accepted', 'Looks fine'],
+                              ['fixed', 'Sorted out'],
+                            ] as const
+                          ).map(([key, label]) => (
+                            <button
+                              key={key}
+                              type="button"
+                              aria-pressed={filter === key}
+                              onClick={() => setFilter(key)}
+                              className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                                filter === key
+                                  ? 'bg-white text-slate-900 font-semibold shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
 
                       <input
                         type="text"
-                        aria-label="Filter findings"
+                        aria-label="Search clues"
                         value={searchText}
                         onChange={(e) => setSearchText(e.target.value)}
-                        placeholder="Filter results…"
-                        className="h-8 px-3 bg-slate-900 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs text-slate-200 placeholder:text-slate-500 w-56"
+                        placeholder="Search clues…"
+                        className="h-10 px-3.5 rounded-xl bg-white border border-[var(--color-border)] focus:border-indigo-600 text-xs text-slate-900 placeholder:text-slate-500 w-full sm:w-64"
                       />
                     </div>
 
-                    <div className="border border-slate-800 bg-slate-900/50 overflow-x-auto">
-                      {filteredFindings.length === 0 ? (
-                        <div className="p-8 text-center text-sm text-slate-400">
-                          No findings match the current filter.
-                        </div>
-                      ) : (
-                        <table className="w-full text-left text-xs">
-                          <thead className="border-b border-slate-800 text-slate-400 font-medium">
-                            <tr>
-                              <th className="px-4 py-3">Signal</th>
-                              <th className="px-4 py-3">Observed data</th>
-                              <th className="px-4 py-3">Status</th>
-                              <th className="px-4 py-3">Context</th>
-                              <th className="px-4 py-3">Note</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/80 align-top">
-                            {filteredFindings.map((f) => {
-                              const draft = drafts[f.id] ?? {
-                                status:
-                                  f.status === 'accepted' || f.status === 'fixed' ? f.status : 'open',
-                                riskNote: f.riskNote ?? '',
-                              };
-                              return (
-                                <tr key={f.id} className="hover:bg-slate-800/30 transition-colors">
-                                  <td
-                                    className={`px-4 py-3 font-mono font-medium whitespace-nowrap ${SEVERITY_TEXT_CLASS[f.severity]}`}
-                                  >
-                                    {f.severity}
-                                  </td>
-                                  <td className="px-4 py-3 min-w-[270px] max-w-sm">
-                                    <div className="font-mono text-slate-200">{f.type}</div>
+                    {filteredFindings.length === 0 ? (
+                      <div className="rounded-2xl border border-[var(--color-border)] bg-white p-10 text-center text-sm text-slate-600">
+                        No clues match this filter. Try clicking &ldquo;Everything&rdquo; above.
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {filteredFindings.map((f) => {
+                          const human = describeFindingForHumans(f);
+                          const draft = drafts[f.id] ?? {
+                            status:
+                              f.status === 'accepted' || f.status === 'fixed' ? f.status : 'open',
+                            riskNote: f.riskNote ?? '',
+                          };
+                          const isHandled = f.status === 'fixed' || f.status === 'accepted';
+                          return (
+                            <article
+                              key={f.id}
+                              className={`rounded-2xl border bg-white p-5 space-y-4 ${
+                                human.urgencyTone === 'danger' && !isHandled
+                                  ? 'border-rose-200'
+                                  : 'border-[var(--color-border)]'
+                              }`}
+                            >
+                              <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                                <div className="space-y-2 min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    {human.urgencyTone === 'danger' && !isHandled ? (
+                                      <span className="inline-flex items-center gap-1 font-semibold text-rose-700">
+                                        <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                                        {human.urgencyLabel}
+                                      </span>
+                                    ) : isHandled ? (
+                                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                        {friendlyStatusLabel(f.status)}
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className={`inline-flex items-center gap-1 font-medium ${
+                                          human.urgencyTone === 'warning' ? 'text-amber-700' : 'text-slate-600'
+                                        }`}
+                                      >
+                                        <Info className="h-3.5 w-3.5" aria-hidden="true" />
+                                        {human.urgencyLabel}
+                                      </span>
+                                    )}
+                                    <span aria-hidden="true" className="text-slate-300">·</span>
+                                    <span className="text-slate-600 font-medium">{human.category}</span>
+                                    {f.platform && (
+                                      <>
+                                        <span aria-hidden="true" className="text-slate-300">·</span>
+                                        <span className="text-slate-600">{f.platform}</span>
+                                      </>
+                                    )}
+                                  </div>
+
+                                  <h3 className="text-base font-bold text-slate-900">{human.title}</h3>
+
+                                  <p className="text-sm text-slate-700 leading-relaxed">{human.plainSummary}</p>
+
+                                  <div className="rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] px-3.5 py-2.5 text-xs space-y-1">
+                                    <div className="text-slate-500 font-medium">What was spotted</div>
                                     {f.url ? (
                                       <a
                                         href={f.url}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        className="font-mono text-emerald-400 hover:text-emerald-300 break-words inline-flex items-center gap-1 mt-1"
+                                        className="font-mono text-indigo-700 hover:text-indigo-800 underline underline-offset-2 wrap-anywhere inline-flex items-center gap-1"
                                       >
                                         <span>{f.value}</span>
-                                        <ExternalLink className="h-3 w-3 shrink-0" />
+                                        <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                                       </a>
                                     ) : (
-                                      <div className="font-mono text-slate-400 break-words mt-1">
-                                        {f.value}
-                                      </div>
+                                      <div className="font-mono text-slate-900 wrap-anywhere">{f.value}</div>
                                     )}
-                                    {f.evidence && (
-                                      <div className="text-[11px] text-slate-400 mt-1 break-words">
-                                        {f.evidence}
-                                      </div>
-                                    )}
-                                    <div className="text-[11px] text-slate-500 mt-1 font-mono">
-                                      {f.platform ? `${f.platform} · ` : ''}
-                                      {f.source}
+                                  </div>
+
+                                  <p className="text-xs text-slate-700 leading-relaxed">
+                                    <strong className="font-semibold text-slate-900">What you can do:</strong>{' '}
+                                    {human.actionAdvice}
+                                  </p>
+
+                                  <details className="text-xs text-slate-600 pt-1">
+                                    <summary className="cursor-pointer hover:text-slate-900 font-medium select-none">
+                                      Technical detail
+                                    </summary>
+                                    <div className="mt-2 font-mono text-[11px] text-slate-700 bg-[#f5f6fb] border border-[var(--color-border)] rounded-xl p-3 space-y-1 wrap-anywhere">
+                                      <div>Signal: {f.type} · Source: {f.source}</div>
+                                      {f.evidence && <div>Evidence: {f.evidence}</div>}
                                     </div>
-                                  </td>
-                                  <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">
-                                    {f.status}
-                                  </td>
-                                  <td className="px-4 py-3 text-slate-300 min-w-[200px] max-w-sm leading-relaxed">
-                                    {f.fixStep}
-                                  </td>
-                                  <td className="px-4 py-3 min-w-[230px]">
-                                    <div className="space-y-1.5">
-                                      <div className="flex items-center gap-2">
-                                        <select
-                                          aria-label={`Status for ${f.type}`}
-                                          value={draft.status}
-                                          onChange={(e) =>
-                                            setDrafts((prev) => ({
-                                              ...prev,
-                                              [f.id]: {
-                                                ...draft,
-                                                status: e.target.value as
-                                                  | 'open'
-                                                  | 'accepted'
-                                                  | 'fixed',
-                                              },
-                                            }))
-                                          }
-                                          className="bg-[#0b0f17] border border-slate-700 px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-emerald-500 focus:outline-none"
-                                        >
-                                          <option value="open">open</option>
-                                          <option value="accepted">accepted</option>
-                                          <option value="fixed">fixed</option>
-                                        </select>
-                                        <button
-                                          type="button"
-                                          disabled={savingId === f.id}
-                                          onClick={() => handleSaveTriage(f)}
-                                          className="px-2.5 py-1 border border-slate-700 hover:border-emerald-500 text-[11px] font-medium text-slate-200 hover:text-emerald-300 cursor-pointer disabled:text-slate-500"
-                                        >
-                                          {savingId === f.id ? 'Saving…' : 'Save'}
-                                        </button>
-                                      </div>
-                                      <input
-                                        type="text"
-                                        aria-label={`Note for ${f.type}`}
-                                        maxLength={1000}
-                                        value={draft.riskNote}
-                                        onChange={(e) =>
-                                          setDrafts((prev) => ({
-                                            ...prev,
-                                            [f.id]: { ...draft, riskNote: e.target.value },
-                                          }))
-                                        }
-                                        placeholder="Optional note"
-                                        className="w-full bg-[#0b0f17] border border-slate-800 focus:border-emerald-500 focus:outline-none px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-600"
-                                      />
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      )}
-                    </div>
+                                  </details>
+                                </div>
+
+                                <div className="lg:w-64 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-100 pt-3 lg:pt-0 lg:pl-5 space-y-2">
+                                  <div className="text-xs font-semibold text-slate-800">Mark this clue</div>
+                                  <div className="flex items-center gap-2">
+                                    <select
+                                      aria-label={`Progress status for ${human.title}`}
+                                      value={draft.status}
+                                      onChange={(e) =>
+                                        setDrafts((prev) => ({
+                                          ...prev,
+                                          [f.id]: {
+                                            ...draft,
+                                            status: e.target.value as 'open' | 'accepted' | 'fixed',
+                                          },
+                                        }))
+                                      }
+                                      className="flex-1 h-9 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] px-2.5 text-xs font-medium text-slate-800 focus:border-indigo-600 cursor-pointer"
+                                    >
+                                      <option value="open">To check</option>
+                                      <option value="accepted">Looks fine to me</option>
+                                      <option value="fixed">Sorted out</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={savingId === f.id}
+                                      onClick={() => handleSaveTriage(f)}
+                                      className="h-9 px-3.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 text-xs font-semibold text-white cursor-pointer disabled:text-slate-500 transition-colors"
+                                    >
+                                      {savingId === f.id ? 'Saving…' : 'Save'}
+                                    </button>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    aria-label={`Personal note for ${human.title}`}
+                                    maxLength={1000}
+                                    value={draft.riskNote}
+                                    onChange={(e) =>
+                                      setDrafts((prev) => ({
+                                        ...prev,
+                                        [f.id]: { ...draft, riskNote: e.target.value },
+                                      }))
+                                    }
+                                    placeholder="Add a reminder note…"
+                                    className="w-full h-9 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 px-3 text-xs text-slate-900 placeholder:text-slate-500"
+                                  />
+                                </div>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </section>
             )}
 
             {!scanning && !active && history.length > 0 && (
-              <section className="space-y-3 pt-4 border-t border-slate-800/80">
-                <div className="flex items-center justify-between text-xs">
-                  <h2 className="font-medium text-slate-300">Recent scans</h2>
+              <section className="space-y-4 pt-2">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-bold text-slate-900">Recent lookups</h2>
                   <button
                     type="button"
                     onClick={() => setNav('history')}
-                    className="text-slate-400 hover:text-emerald-400 cursor-pointer"
+                    className="text-xs font-semibold text-indigo-700 hover:text-indigo-800 cursor-pointer"
                   >
-                    View all
+                    See all saved history
                   </button>
                 </div>
                 <ScanHistoryView
@@ -1316,7 +1600,10 @@ export default function App() {
                   onDelete={handleDeleteScan}
                   onOpenCase={handleOpenCase}
                   onDeleteCase={handleDeleteCase}
-                  onStartNew={() => setNav('scanner')}
+                  onStartNew={() => {
+                    setNav('scanner');
+                    requestAnimationFrame(() => inputRef.current?.focus());
+                  }}
                 />
               </section>
             )}
@@ -1344,17 +1631,15 @@ export default function App() {
         )}
 
         {nav === 'history' && (
-          <section className="space-y-5">
-            <div className="space-y-1">
-              <h1 className="text-2xl font-semibold tracking-tight text-slate-100">Scan history &amp; case dossiers</h1>
-              <p className="text-sm text-slate-400">
-                {storageBackend === 'postgres' ? (
-                  <>Stored in PostgreSQL (<span className="font-mono text-xs text-slate-300">DATABASE_URL</span>).</>
-                ) : (
-                  <>
-                    Stored locally in SQLite (<span className="font-mono text-xs text-slate-300">.data/exposure-audit.sqlite</span>).
-                  </>
-                )}
+          <section className="space-y-6">
+            <div className="space-y-1.5">
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+                My saved history
+              </h1>
+              <p className="text-sm text-slate-600">
+                {storageBackend === 'postgres'
+                  ? 'Every lookup you run is saved privately in your PostgreSQL database.'
+                  : 'Every lookup you run is saved privately on this device so you can check back anytime.'}
               </p>
             </div>
             <ScanHistoryView
@@ -1366,52 +1651,107 @@ export default function App() {
               onDelete={handleDeleteScan}
               onOpenCase={handleOpenCase}
               onDeleteCase={handleDeleteCase}
-              onStartNew={() => setNav('scanner')}
+              onStartNew={() => {
+                setNav('scanner');
+                requestAnimationFrame(() => inputRef.current?.focus());
+              }}
             />
           </section>
         )}
       </main>
 
+      <nav
+        aria-label="Mobile navigation"
+        className="no-print sm:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-[var(--color-border)] grid grid-cols-4 items-center px-2"
+      >
+        <button
+          type="button"
+          aria-current={nav === 'scanner' ? 'page' : undefined}
+          onClick={() => setNav('scanner')}
+          className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
+            nav === 'scanner' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+          }`}
+        >
+          <Search className="h-5 w-5" aria-hidden="true" />
+          <span className="text-[11px] leading-tight whitespace-nowrap">Lookup</span>
+        </button>
+        <button
+          type="button"
+          aria-current={nav === 'wayback' ? 'page' : undefined}
+          onClick={() => setNav('wayback')}
+          className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
+            nav === 'wayback' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+          }`}
+        >
+          <Archive className="h-5 w-5" aria-hidden="true" />
+          <span className="text-[11px] leading-tight whitespace-nowrap">Archive</span>
+        </button>
+        <button
+          type="button"
+          aria-current={nav === 'ai' ? 'page' : undefined}
+          onClick={() => {
+            setNav('ai');
+            loadAiMeta();
+          }}
+          className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
+            nav === 'ai' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+          }`}
+        >
+          <Sparkles className="h-5 w-5" aria-hidden="true" />
+          <span className="text-[11px] leading-tight whitespace-nowrap">Sidekick</span>
+        </button>
+        <button
+          type="button"
+          aria-current={nav === 'history' ? 'page' : undefined}
+          onClick={() => {
+            setNav('history');
+            loadHistory();
+          }}
+          className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
+            nav === 'history' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+          }`}
+        >
+          <History className="h-5 w-5" aria-hidden="true" />
+          <span className="text-[11px] leading-tight whitespace-nowrap">History</span>
+        </button>
+      </nav>
+
       {active && (
         <article className="print-only max-w-4xl mx-auto p-6 text-slate-900 bg-white space-y-5 text-xs">
           <header className="border-b-2 border-slate-900 pb-3">
-            <div className="text-[11px] font-mono uppercase tracking-wider text-slate-600">
-              Exposure Audit — Passive OSINT Case Dossier
+            <div className="text-[11px] font-medium text-slate-600">
+              Exposure Audit — Personal Digital Footprint Summary
             </div>
-            <h1 className="text-xl font-bold font-mono mt-1">
+            <h1 className="text-xl font-bold mt-1">
               {activeDossier ? activeDossier.caseRecord.title : active.scan.inputValue}
             </h1>
             <p className="text-[11px] text-slate-600 mt-1">
-              Root target: <span className="font-mono">{activeDossier?.caseRecord.rootTarget ?? active.scan.inputValue}</span> · Generated:{' '}
-              {new Date().toISOString()}
+              Looked up: <span className="font-mono">{activeDossier?.caseRecord.rootTarget ?? active.scan.inputValue}</span> · Created:{' '}
+              {new Date().toLocaleString()}
             </p>
           </header>
 
-          <section className="grid grid-cols-5 gap-2">
+          <section className="grid grid-cols-4 gap-2">
             <div className="border border-slate-300 p-2">
-              <div className="text-[10px] text-slate-500">Targets</div>
+              <div className="text-[10px] text-slate-500">Connected items</div>
               <div className="text-base font-bold">{activeDossier?.report.targetsCount ?? 1}</div>
             </div>
             <div className="border border-slate-300 p-2">
-              <div className="text-[10px] text-slate-500">Critical</div>
+              <div className="text-[10px] text-slate-500">Watch out</div>
               <div className="text-base font-bold text-rose-700">
-                {(activeDossier?.report.counts ?? active.report.counts).critical}
+                {(activeDossier?.report.counts ?? active.report.counts).critical +
+                  (activeDossier?.report.counts ?? active.report.counts).high}
               </div>
             </div>
             <div className="border border-slate-300 p-2">
-              <div className="text-[10px] text-slate-500">High</div>
-              <div className="text-base font-bold text-orange-700">
-                {(activeDossier?.report.counts ?? active.report.counts).high}
-              </div>
-            </div>
-            <div className="border border-slate-300 p-2">
-              <div className="text-[10px] text-slate-500">Medium</div>
+              <div className="text-[10px] text-slate-500">Worth a peek</div>
               <div className="text-base font-bold text-amber-700">
-                {(activeDossier?.report.counts ?? active.report.counts).medium}
+                {(activeDossier?.report.counts ?? active.report.counts).medium +
+                  (activeDossier?.report.counts ?? active.report.counts).low}
               </div>
             </div>
             <div className="border border-slate-300 p-2">
-              <div className="text-[10px] text-slate-500">Total findings</div>
+              <div className="text-[10px] text-slate-500">Total clues</div>
               <div className="text-base font-bold">
                 {(activeDossier?.report ?? active.report).findingsCount}
               </div>
@@ -1421,21 +1761,21 @@ export default function App() {
           {activeDossier && activeDossier.report.targets.length > 0 && (
             <section className="print-avoid-break space-y-1.5">
               <h2 className="text-sm font-semibold border-b border-slate-300 pb-1">
-                Linked Targets ({activeDossier.report.targetsCount})
+                Connected targets ({activeDossier.report.targetsCount})
               </h2>
               <table className="w-full border-collapse text-left">
                 <thead>
                   <tr className="bg-slate-100">
                     <th className="border border-slate-300 px-2 py-1">Target</th>
                     <th className="border border-slate-300 px-2 py-1">Type</th>
-                    <th className="border border-slate-300 px-2 py-1">Scans</th>
+                    <th className="border border-slate-300 px-2 py-1">Checks</th>
                   </tr>
                 </thead>
                 <tbody>
                   {activeDossier.report.targets.map((t) => (
                     <tr key={`${t.inputType}:${t.inputValue}`}>
                       <td className="border border-slate-300 px-2 py-1 font-mono">{t.inputValue}</td>
-                      <td className="border border-slate-300 px-2 py-1 font-mono">{t.inputType}</td>
+                      <td className="border border-slate-300 px-2 py-1">{friendlyTargetTypeLabel(t.inputType)}</td>
                       <td className="border border-slate-300 px-2 py-1">{t.scanCount}</td>
                     </tr>
                   ))}
@@ -1446,37 +1786,40 @@ export default function App() {
 
           {(activeDossier?.aiRuns.length ? activeDossier.aiRuns : active.ai ? [active.ai] : []).map((aiRun) => (
             <section key={aiRun.scanId} className="print-avoid-break border border-slate-300 bg-slate-50 p-3 space-y-1">
-              <div className="font-semibold">AI Summary ({aiRun.model})</div>
+              <div className="font-semibold">AI Sidekick Summary ({aiRun.model})</div>
               <p className="whitespace-pre-wrap leading-relaxed">{aiRun.summary}</p>
             </section>
           ))}
 
           <section className="space-y-1.5">
             <h2 className="text-sm font-semibold border-b border-slate-300 pb-1">
-              Unified Findings ({(activeDossier?.report ?? active.report).findingsCount})
+              All Clues ({(activeDossier?.report ?? active.report).findingsCount})
             </h2>
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="bg-slate-100">
                   <th className="border border-slate-300 px-2 py-1">#</th>
-                  <th className="border border-slate-300 px-2 py-1">Severity</th>
-                  <th className="border border-slate-300 px-2 py-1">Target</th>
-                  <th className="border border-slate-300 px-2 py-1">Signal</th>
-                  <th className="border border-slate-300 px-2 py-1">Value</th>
-                  <th className="border border-slate-300 px-2 py-1">Context / Remediation</th>
+                  <th className="border border-slate-300 px-2 py-1">Priority</th>
+                  <th className="border border-slate-300 px-2 py-1">Checked</th>
+                  <th className="border border-slate-300 px-2 py-1">Clue</th>
+                  <th className="border border-slate-300 px-2 py-1">Detail</th>
+                  <th className="border border-slate-300 px-2 py-1">What you can do</th>
                 </tr>
               </thead>
               <tbody>
-                {(activeDossier?.report ?? active.report).findings.map((f) => (
-                  <tr key={f.id} className="print-avoid-break">
-                    <td className="border border-slate-300 px-2 py-1">{f.rank}</td>
-                    <td className="border border-slate-300 px-2 py-1 font-mono uppercase">{f.severity}</td>
-                    <td className="border border-slate-300 px-2 py-1 font-mono">{f.inputValue}</td>
-                    <td className="border border-slate-300 px-2 py-1 font-mono">{f.type}</td>
-                    <td className="border border-slate-300 px-2 py-1 font-mono break-all">{f.value}</td>
-                    <td className="border border-slate-300 px-2 py-1">{f.fixStep}</td>
-                  </tr>
-                ))}
+                {(activeDossier?.report ?? active.report).findings.map((f) => {
+                  const human = describeFindingForHumans(f);
+                  return (
+                    <tr key={f.id} className="print-avoid-break">
+                      <td className="border border-slate-300 px-2 py-1">{f.rank}</td>
+                      <td className="border border-slate-300 px-2 py-1">{human.urgencyLabel}</td>
+                      <td className="border border-slate-300 px-2 py-1 font-mono">{f.inputValue}</td>
+                      <td className="border border-slate-300 px-2 py-1 font-medium">{human.title}</td>
+                      <td className="border border-slate-300 px-2 py-1 font-mono break-all">{f.value}</td>
+                      <td className="border border-slate-300 px-2 py-1">{human.actionAdvice}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </section>

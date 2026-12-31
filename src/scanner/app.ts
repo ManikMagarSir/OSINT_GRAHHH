@@ -299,9 +299,16 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
 
     const abortController = new AbortController();
     let closed = false;
+    const heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 5000);
+
     res.on('close', () => {
       if (!res.writableEnded) {
         closed = true;
+        clearInterval(heartbeat);
         abortController.abort();
       }
     });
@@ -361,6 +368,7 @@ export function createInstantScanApp(options: InstantScanAppOptions): express.Ex
       await store.failScan(scan.id, message, now());
       emit('error', { error: message });
     } finally {
+      clearInterval(heartbeat);
       if (!res.writableEnded) {
         res.end();
       }

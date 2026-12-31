@@ -1,20 +1,67 @@
 @import "tailwindcss";
 
+:root {
+  --color-background: #f5f6fb;
+  --color-surface: #ffffff;
+  --color-surface-muted: #eef0f7;
+  --color-border: #e2e6f0;
+  --color-border-strong: #cbd2e3;
+  --color-foreground: #111827;
+  --color-muted-foreground: #4b5563;
+  --color-primary: #4338ca;
+  --color-primary-hover: #3730a3;
+  --color-ring: #4f46e5;
+}
+
 @theme {
+  --font-display: "Bricolage Grotesque", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
+  html {
+    scroll-padding-top: 5rem;
+    color-scheme: light;
+  }
+
   body {
-    background-color: #0b0f17;
-    color: #e5e7eb;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+
+  .wrap-anywhere {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
@@ -47,4 +94,3 @@
     page-break-inside: avoid;
   }
 }
-

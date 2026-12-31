@@ -17,6 +17,7 @@ import {
   type WaybackEntry,
 } from '../api';
 import type { ScanInputType } from '../shared/detect';
+import { friendlyTargetTypeLabel } from '../utils/plainEnglish';
 
 interface WaybackPanelProps {
   mode: 'standalone' | 'embedded';
@@ -44,7 +45,7 @@ function buildEntriesFromScanFindings(findings: RankedScanFinding[]): WaybackEnt
         statusCode: String(f.metadata?.stats?.find((s) => s.label === 'HTTP')?.value ?? '—'),
         mimeType: '',
         category: isLeaked ? 'leaked_file' : 'snapshot',
-        leakedReason: isLeaked ? f.metadata?.displayName || 'Sensitive / leaked path' : null,
+        leakedReason: isLeaked ? f.metadata?.displayName || 'Sensitive or backup-looking file' : null,
         riskLevel: f.severity === 'high' ? 'high' : isLeaked ? 'medium' : 'info',
         platform: f.platform,
       };
@@ -80,6 +81,19 @@ export function WaybackPanel({
     setInspectError(null);
   }, [initialTarget, initialType]);
 
+  useEffect(() => {
+    if (!inspectingUrl) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setInspectingUrl(null);
+        setInspectData(null);
+        setInspectError(null);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectingUrl]);
+
   const embeddedEntries = useMemo(
     () => (mode === 'embedded' ? buildEntriesFromScanFindings(scanFindings) : []),
     [mode, scanFindings],
@@ -114,7 +128,7 @@ export function WaybackPanel({
   async function runDiscovery(overrideTarget?: string, overrideType?: 'auto' | 'domain' | 'username') {
     const queryValue = (overrideTarget ?? target).trim();
     if (!queryValue) {
-      setError('Enter a domain or username to search Wayback Machine.');
+      setError('Enter a website address or username to look up saved pages.');
       return;
     }
     const chosenType = overrideType ?? targetType;
@@ -130,7 +144,7 @@ export function WaybackPanel({
       );
       setResult(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Wayback Machine lookup failed.');
+      setError(err instanceof Error ? err.message : 'Old page lookup failed.');
     } finally {
       setLoading(false);
     }
@@ -153,61 +167,65 @@ export function WaybackPanel({
       });
       setInspectData(data);
     } catch (err) {
-      setInspectError(err instanceof Error ? err.message : 'Could not inspect Wayback snapshot.');
+      setInspectError(err instanceof Error ? err.message : 'Could not open saved snapshot details.');
     }
   }
 
-  const showInspector = Boolean(inspectingUrl && (inspectData || inspectError || (!inspectData && !inspectError)));
+  const showInspector = Boolean(inspectingUrl);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {mode === 'standalone' ? (
-        <section className="space-y-4">
-          <div className="space-y-1">
-            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-100">
-              Wayback Machine discovery
+        <section className="rounded-3xl border border-[var(--color-border)] bg-white p-6 space-y-5">
+          <div className="space-y-1.5">
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+              Time Machine — Old &amp; Deleted Pages
             </h1>
-            <p className="text-sm text-slate-400 max-w-3xl">
-              Query the Internet Archive CDX index to uncover historical URLs, archived web pages, and potentially leaked files (.env, .git, backups, SQL dumps, admin paths) for any domain or username.
+            <p className="text-sm text-slate-600 max-w-3xl leading-relaxed">
+              See older versions of a website or username profile saved over the years—including forgotten backup files or pages that were later deleted.
             </p>
           </div>
 
-          <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-2.5">
-            <div className="relative flex-1">
-              <Archive className="h-4 w-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <form onSubmit={handleSubmit} noValidate className="flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1 min-w-0">
+              <Archive className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
               <input
                 type="text"
-                aria-label="Wayback domain or username"
+                aria-label="Website or username to search in archive"
+                aria-invalid={Boolean(error)}
                 value={target}
-                onChange={(e) => setTarget(e.target.value)}
-                placeholder="example.com or octocat"
-                className="w-full h-11 pl-10 pr-4 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm font-mono text-slate-100 placeholder:text-slate-500"
+                onChange={(e) => {
+                  setTarget(e.target.value);
+                  if (error) setError(null);
+                }}
+                placeholder="Website (example.com) or @username"
+                className="w-full h-12 pl-10 pr-4 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-sm text-slate-900 placeholder:text-slate-500"
               />
             </div>
 
             <select
-              aria-label="Wayback target type"
+              aria-label="Choose website or username"
               value={targetType}
               onChange={(e) => setTargetType(e.target.value as 'auto' | 'domain' | 'username')}
-              className="h-11 px-3 bg-slate-900 border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-medium text-slate-200 shrink-0"
+              className="h-12 px-3.5 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-sm font-medium text-slate-800 shrink-0 cursor-pointer"
             >
-              <option value="auto">Auto-detect</option>
-              <option value="domain">Domain</option>
+              <option value="auto">Anything</option>
+              <option value="domain">Website</option>
               <option value="username">Username</option>
             </select>
 
             <button
               type="submit"
-              disabled={loading || !target.trim()}
-              className="h-11 px-5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              disabled={loading}
+              className="h-12 px-6 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
             >
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-              {loading ? 'Searching archives…' : 'Discover archives'}
+              {loading ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Search className="h-4 w-4" aria-hidden="true" />}
+              {loading ? 'Looking back…' : 'Search Time Machine'}
             </button>
           </form>
 
-          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
-            <span className="text-slate-500">Examples:</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <span>Try an example:</span>
             {[
               { label: 'example.com', type: 'domain' as const },
               { label: 'octocat', type: 'username' as const },
@@ -218,8 +236,9 @@ export function WaybackPanel({
                 onClick={() => {
                   setTarget(sample.label);
                   setTargetType(sample.type);
+                  if (error) setError(null);
                 }}
-                className="font-mono text-slate-300 hover:text-emerald-400 cursor-pointer"
+                className="px-2.5 py-1 rounded-lg bg-[#f5f6fb] hover:bg-indigo-50 text-slate-800 hover:text-indigo-800 font-mono transition-colors cursor-pointer"
               >
                 {sample.label}
               </button>
@@ -227,94 +246,94 @@ export function WaybackPanel({
           </div>
         </section>
       ) : (
-        <div className="flex flex-wrap items-center justify-between gap-3 border border-slate-800 bg-slate-900/50 p-4">
-          <div className="space-y-0.5">
-            <h3 className="text-sm font-medium text-slate-100">
-              Wayback Machine historical discovery for{' '}
-              <span className="font-mono text-emerald-300">{initialTarget}</span>
+        <div className="rounded-2xl border border-[var(--color-border)] bg-white p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h3 className="text-base font-bold text-slate-900">
+              Time Machine snapshots for <span className="font-mono text-indigo-700">{initialTarget}</span>
             </h3>
-            <p className="text-xs text-slate-400">
+            <p className="text-sm text-slate-600">
               {result
-                ? `Loaded full CDX archive (${result.totalReturned} unique archived URLs)`
+                ? `Loaded ${result.totalReturned} saved pages from the Internet Archive.`
                 : embeddedEntries.length > 0
-                  ? `Showing top ${embeddedEntries.length} archived URLs from passive scan — load the full index to inspect up to 120 snapshots and leaked files.`
-                  : 'Fetch up to 120 historical URLs, snapshots, and leaked file candidates from the Wayback CDX index.'}
+                  ? `Showing ${embeddedEntries.length} sample snapshots found during your lookup. Load more to browse up to 120 older pages.`
+                  : 'Browse up to 120 older web pages and files saved over time.'}
             </p>
           </div>
           <button
             type="button"
             disabled={loading}
             onClick={() => runDiscovery(initialTarget, initialType)}
-            className="px-3.5 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
-            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-            {loading ? 'Fetching CDX index…' : result ? 'Refresh CDX index' : 'Fetch full Wayback index'}
+            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Archive className="h-3.5 w-3.5" aria-hidden="true" />}
+            {loading ? 'Loading history…' : result ? 'Refresh snapshots' : 'Load full Time Machine'}
           </button>
         </div>
       )}
 
       {error && (
-        <div role="alert" className="border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-xs text-rose-200">
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
           {error}
         </div>
       )}
 
       {!result && embeddedUnknownNote && (
-        <div className="border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           {embeddedUnknownNote}
         </div>
       )}
 
       {result && result.status === 'unknown' && (
-        <div className="border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
-          {result.error || 'Wayback Machine CDX was unavailable or rate-limited (status: unknown).'}
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          {result.error || 'The Internet Archive did not respond in time. Try again in a moment.'}
         </div>
       )}
 
       {(result || activeEntries.length > 0) && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="border border-slate-800 bg-slate-900/50 px-3.5 py-2.5">
-              <div className="text-[11px] text-slate-500">Archived URLs</div>
-              <div className="font-mono text-lg font-semibold text-slate-100 tabular-nums">
+            <div className="rounded-2xl border border-[var(--color-border)] bg-white px-4 py-3">
+              <div className="text-xs text-slate-600">Saved pages</div>
+              <div className="text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                 {activeEntries.length}
               </div>
             </div>
-            <div className="border border-slate-800 bg-slate-900/50 px-3.5 py-2.5">
-              <div className="text-[11px] text-slate-500">Leaked / sensitive</div>
-              <div className={`font-mono text-lg font-semibold tabular-nums ${leakedTotal > 0 ? 'text-orange-400' : 'text-slate-100'}`}>
+            <div className="rounded-2xl border border-[var(--color-border)] bg-white px-4 py-3">
+              <div className="text-xs text-slate-600">Sensitive files</div>
+              <div className={`text-xl font-bold tabular-nums mt-0.5 ${leakedTotal > 0 ? 'text-rose-700' : 'text-slate-900'}`}>
                 {leakedTotal}
               </div>
             </div>
-            <div className="border border-slate-800 bg-slate-900/50 px-3.5 py-2.5">
-              <div className="text-[11px] text-slate-500">Web snapshots</div>
-              <div className="font-mono text-lg font-semibold text-slate-100 tabular-nums">
+            <div className="rounded-2xl border border-[var(--color-border)] bg-white px-4 py-3">
+              <div className="text-xs text-slate-600">Normal snapshots</div>
+              <div className="text-xl font-bold text-slate-900 tabular-nums mt-0.5">
                 {snapshotTotal}
               </div>
             </div>
-            <div className="border border-slate-800 bg-slate-900/50 px-3.5 py-2.5">
-              <div className="text-[11px] text-slate-500">CDX status</div>
-              <div className="font-mono text-sm font-medium text-emerald-400 pt-1">
-                {result ? `${result.status} (${result.targetType})` : 'from scan'}
+            <div className="rounded-2xl border border-[var(--color-border)] bg-white px-4 py-3">
+              <div className="text-xs text-slate-600">Archive status</div>
+              <div className="text-sm font-semibold text-indigo-700 pt-1.5">
+                {result ? (result.status === 'ok' ? 'Connected' : 'Partial / Timed out') : 'From summary'}
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1 p-0.5 bg-slate-900 border border-slate-800">
+            <div role="group" aria-label="Filter archived pages" className="flex flex-wrap items-center gap-1 p-1 rounded-2xl bg-[#eef0f7] border border-[var(--color-border)]">
               {(
                 [
                   ['all', `All (${activeEntries.length})`],
-                  ['leaked_file', `Leaked files (${leakedTotal})`],
-                  ['snapshot', `Snapshots (${snapshotTotal})`],
+                  ['leaked_file', `Sensitive files (${leakedTotal})`],
+                  ['snapshot', `Regular pages (${snapshotTotal})`],
                 ] as const
               ).map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
+                  aria-pressed={filter === key}
                   onClick={() => setFilter(key)}
-                  className={`px-2.5 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                    filter === key ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                  className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    filter === key ? 'bg-white text-slate-900 font-semibold shadow-xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   {label}
@@ -324,31 +343,31 @@ export function WaybackPanel({
 
             <input
               type="text"
-              aria-label="Filter archived URLs"
+              aria-label="Filter saved pages"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter URLs or paths…"
-              className="h-8 px-3 bg-slate-900 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs text-slate-200 placeholder:text-slate-500 w-60"
+              placeholder="Search saved page links…"
+              className="h-10 px-3.5 rounded-xl bg-white border border-[var(--color-border)] focus:border-indigo-600 text-xs text-slate-900 placeholder:text-slate-500 w-full sm:w-64"
             />
           </div>
 
-          <div className="border border-slate-800 bg-slate-900/50 overflow-x-auto">
+          <div className="rounded-2xl border border-[var(--color-border)] bg-white overflow-x-auto">
             {filteredEntries.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-400">
-                No archived URLs match the current filter.
+              <div className="p-8 text-center text-sm text-slate-600">
+                No saved pages match that filter.
               </div>
             ) : (
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-slate-400 font-medium">
+                <thead className="border-b border-[var(--color-border)] bg-[#f5f6fb] text-slate-700 font-semibold">
                   <tr>
-                    <th className="px-4 py-3">Category</th>
-                    <th className="px-4 py-3">Archived URL</th>
-                    <th className="px-4 py-3">Captured</th>
-                    <th className="px-4 py-3">HTTP</th>
+                    <th className="px-4 py-3">Type</th>
+                    <th className="px-4 py-3">Saved page address</th>
+                    <th className="px-4 py-3">Date saved</th>
+                    <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/80 align-top">
+                <tbody className="divide-y divide-slate-100 align-top">
                   {filteredEntries.map((entry) => {
                     const isLeaked = entry.category === 'leaked_file';
                     const isSelected = inspectingUrl === entry.snapshotUrl;
@@ -356,58 +375,57 @@ export function WaybackPanel({
                       <tr
                         key={`${entry.snapshotUrl}-${entry.url}`}
                         className={`transition-colors ${
-                          isSelected ? 'bg-emerald-950/20' : 'hover:bg-slate-800/30'
+                          isSelected ? 'bg-indigo-50/60' : 'hover:bg-[#f5f6fb]/80'
                         }`}
                       >
                         <td className="px-4 py-3 whitespace-nowrap">
                           {isLeaked ? (
                             <span
-                              className={`inline-flex items-center gap-1 font-mono font-medium ${
-                                entry.riskLevel === 'high' ? 'text-rose-400' : 'text-orange-400'
+                              className={`inline-flex items-center gap-1 font-semibold ${
+                                entry.riskLevel === 'high' ? 'text-rose-700' : 'text-amber-700'
                               }`}
                             >
-                              <FileWarning className="h-3.5 w-3.5 shrink-0" />
-                              leaked ({entry.riskLevel})
+                              <FileWarning className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              Sensitive file
                             </span>
                           ) : (
-                            <span className="font-mono text-sky-300">snapshot</span>
+                            <span className="text-slate-700 font-medium">Web page</span>
                           )}
                         </td>
-                        <td className="px-4 py-3 min-w-[280px] max-w-md">
-                          <div className="font-mono text-slate-200 break-all">{entry.url}</div>
+                        <td className="px-4 py-3 min-w-[260px] max-w-md">
+                          <div className="font-mono text-slate-900 wrap-anywhere">{entry.url}</div>
                           {entry.leakedReason && (
-                            <div className="text-[11px] text-orange-300 mt-0.5">{entry.leakedReason}</div>
+                            <div className="text-xs text-amber-800 mt-0.5">{entry.leakedReason}</div>
                           )}
                           {entry.platform && (
-                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                              prefix: {entry.platform}
+                            <div className="text-xs text-slate-500 mt-0.5">
+                              Site section: {entry.platform}
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">
+                        <td className="px-4 py-3 text-slate-700 whitespace-nowrap tabular-nums">
                           {entry.archivedAt}
                         </td>
-                        <td className="px-4 py-3 font-mono text-slate-400 whitespace-nowrap">
+                        <td className="px-4 py-3 text-slate-600 whitespace-nowrap tabular-nums">
                           {entry.statusCode || '—'}
-                          {entry.mimeType ? ` · ${entry.mimeType}` : ''}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-2">
                             <button
                               type="button"
                               onClick={() => inspectEntry(entry)}
-                              className="px-2.5 py-1 border border-slate-700 hover:border-emerald-500 text-[11px] font-medium text-emerald-300 cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg border border-[var(--color-border)] bg-white hover:border-indigo-600 text-xs font-medium text-indigo-700 cursor-pointer transition-colors"
                             >
-                              Inspect snapshot
+                              Preview details
                             </button>
                             <a
                               href={entry.snapshotUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="px-2 py-1 border border-slate-800 hover:border-slate-600 text-[11px] font-mono text-slate-300 inline-flex items-center gap-1"
+                              className="px-3 py-1.5 rounded-lg border border-[var(--color-border)] hover:border-slate-300 text-xs text-slate-700 inline-flex items-center gap-1 transition-colors"
                             >
-                              Archive
-                              <ExternalLink className="h-3 w-3" />
+                              View copy
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
                             </a>
                           </div>
                         </td>
@@ -423,55 +441,55 @@ export function WaybackPanel({
 
       {showInspector && (
         <section
-          aria-label="Wayback snapshot inspector"
-          className="border border-emerald-500/50 bg-slate-900/90 p-5 space-y-4"
+          aria-label="Saved page preview"
+          className="rounded-2xl border border-indigo-600/40 bg-white p-6 space-y-4"
         >
-          <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-3">
+          <div className="flex items-start justify-between gap-4 border-b border-[var(--color-border)] pb-3">
             <div className="min-w-0 space-y-1">
-              <div className="font-mono text-[11px] uppercase tracking-wider text-emerald-400">
-                {inspectData?.subtitle ?? 'Wayback Snapshot Inspector'}
+              <div className="text-xs font-semibold text-indigo-700">
+                {inspectData?.subtitle ?? 'Saved Page Preview'}
               </div>
-              <h4 className="text-base font-semibold text-slate-100 break-words">
+              <h4 className="text-base font-bold text-slate-900 wrap-anywhere">
                 {inspectData?.title ?? inspectingUrl}
               </h4>
             </div>
             <button
               type="button"
-              aria-label="Close snapshot inspector"
+              aria-label="Close preview"
               onClick={() => {
                 setInspectingUrl(null);
                 setInspectData(null);
                 setInspectError(null);
               }}
-              className="p-1.5 border border-slate-700 hover:border-slate-500 text-slate-300 cursor-pointer shrink-0"
+              className="min-h-[36px] min-w-[36px] rounded-xl inline-flex items-center justify-center p-1.5 border border-[var(--color-border)] hover:border-slate-300 text-slate-600 cursor-pointer shrink-0 transition-colors"
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
           {!inspectData && !inspectError && (
-            <div className="flex items-center gap-2 text-xs text-slate-300 py-2">
-              <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-              Fetching archived snapshot content and extracting historical entities…
+            <div className="flex items-center gap-2 text-sm text-slate-600 py-2">
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none text-indigo-700" aria-hidden="true" />
+              Reading saved page details…
             </div>
           )}
 
           {inspectError && (
-            <div className="border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800">
               {inspectError}
             </div>
           )}
 
           {inspectData && (
             <div className="space-y-4">
-              <p className="text-sm text-slate-300">{inspectData.summary}</p>
+              <p className="text-sm text-slate-700">{inspectData.summary}</p>
 
               {inspectData.details.length > 0 && (
-                <dl className="grid grid-cols-1 gap-2 text-xs border-t border-slate-800 pt-3">
+                <dl className="grid grid-cols-1 gap-2.5 text-xs border-t border-[var(--color-border)] pt-3">
                   {inspectData.details.map((d) => (
-                    <div key={d.label} className="space-y-0.5">
-                      <dt className="text-slate-500 font-mono text-[11px]">{d.label}</dt>
-                      <dd className="text-slate-200 break-words font-mono text-[11px] bg-[#0b0f17] border border-slate-800 p-2.5">
+                    <div key={d.label} className="space-y-1">
+                      <dt className="text-slate-500 font-medium">{d.label}</dt>
+                      <dd className="text-slate-800 wrap-anywhere font-mono bg-[#f5f6fb] border border-[var(--color-border)] rounded-xl p-3">
                         {d.value}
                       </dd>
                     </div>
@@ -480,10 +498,10 @@ export function WaybackPanel({
               )}
 
               {inspectData.emails.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-3">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-                    <Mail className="h-3.5 w-3.5 text-emerald-400" />
-                    Archived emails extracted ({inspectData.emails.length})
+                <div className="space-y-2 border-t border-[var(--color-border)] pt-3">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <Mail className="h-3.5 w-3.5 text-indigo-700" aria-hidden="true" />
+                    Emails found on this old page ({inspectData.emails.length})
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {inspectData.emails.map((em) => (
@@ -491,9 +509,9 @@ export function WaybackPanel({
                         key={em.email}
                         type="button"
                         onClick={() => onPivot(em.email, 'email', 'passive')}
-                        className="px-2.5 py-1 border border-slate-700 hover:border-emerald-500 bg-[#0b0f17] text-xs font-mono text-emerald-300 cursor-pointer"
+                        className="px-3 py-1.5 rounded-xl border border-[var(--color-border)] hover:border-indigo-600 bg-[#f5f6fb] text-xs font-mono text-indigo-800 cursor-pointer transition-colors"
                       >
-                        {em.email} · Pivot
+                        {em.email} · Check email
                       </button>
                     ))}
                   </div>
@@ -501,10 +519,10 @@ export function WaybackPanel({
               )}
 
               {inspectData.pivots.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-3">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
-                    <Globe className="h-3.5 w-3.5 text-slate-400" />
-                    Pivot to archived entities
+                <div className="space-y-2 border-t border-[var(--color-border)] pt-3">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <Globe className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                    Related clues found on this page
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {inspectData.pivots.map((p) => (
@@ -512,9 +530,9 @@ export function WaybackPanel({
                         key={`${p.type}-${p.value}`}
                         type="button"
                         onClick={() => onPivot(p.value, p.type, 'passive')}
-                        className="px-2.5 py-1 border border-slate-700 hover:border-emerald-500 bg-[#0b0f17] text-xs font-mono text-slate-200 hover:text-emerald-300 cursor-pointer"
+                        className="px-3 py-1.5 rounded-xl border border-[var(--color-border)] hover:border-indigo-600 bg-[#f5f6fb] text-xs text-slate-800 cursor-pointer transition-colors"
                       >
-                        {p.type}: {p.label}
+                        {friendlyTargetTypeLabel(p.type)}: <span className="font-mono">{p.label}</span>
                       </button>
                     ))}
                   </div>

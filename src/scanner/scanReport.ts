@@ -374,11 +374,36 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
   ];
   const edges: ScanGraphEdge[] = [];
 
-  const count = findings.length;
-  findings.forEach((f, idx) => {
-    const angle = (2 * Math.PI * idx) / Math.max(count, 1) - Math.PI / 2;
-    const radiusX = count > 12 ? 235 : count > 6 ? 210 : 185;
-    const radiusY = count > 12 ? 132 : count > 6 ? 118 : 105;
+  // Prioritize highest-severity and metadata-rich findings (capped at 20 finding nodes to keep the SVG legible).
+  const ranked = [...findings].sort((a, b) => {
+    const statusDiff = (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9);
+    if (statusDiff !== 0) return statusDiff;
+    const sevDiff = (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
+    if (sevDiff !== 0) return sevDiff;
+    return a.type.localeCompare(b.type);
+  });
+  const seenKey = new Set<string>();
+  const graphFindings: StoredFinding[] = [];
+  for (const f of ranked) {
+    const hasLinked = Boolean(f.metadata?.emails?.length || f.metadata?.links?.length);
+    const dedupKey = `${f.type}::${f.value.toLowerCase()}`;
+    if (seenKey.has(dedupKey) && !hasLinked) continue;
+    seenKey.add(dedupKey);
+    graphFindings.push(f);
+    if (graphFindings.length >= 20) break;
+  }
+
+  const innerRingCount = graphFindings.length <= 12 ? graphFindings.length : 8;
+  const outerRingCount = Math.max(0, graphFindings.length - innerRingCount);
+
+  graphFindings.forEach((f, idx) => {
+    const inInner = idx < innerRingCount;
+    const ringCount = inInner ? innerRingCount : outerRingCount;
+    const ringIdx = inInner ? idx : idx - innerRingCount;
+    const angleOffset = inInner ? 0 : Math.PI / Math.max(ringCount, 1);
+    const angle = (2 * Math.PI * ringIdx) / Math.max(ringCount, 1) - Math.PI / 2 + angleOffset;
+    const radiusX = inInner ? (ringCount <= 6 ? 215 : 245) : 385;
+    const radiusY = inInner ? (ringCount <= 6 ? 120 : 138) : 225;
     const nodeId = `finding:${f.id}`;
     const label =
       f.platform && (f.type === 'username_profile_found' || f.type === 'username_check_unknown')
@@ -400,7 +425,7 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
       status: f.status,
       source: f.source,
       url: f.url,
-      x: clampCoord(centerX + Math.cos(angle) * radiusX, 75, 885),
+      x: clampCoord(centerX + Math.cos(angle) * radiusX, 78, 882),
       y: clampCoord(centerY + Math.sin(angle) * radiusY, 30, 530),
     });
 
@@ -438,9 +463,9 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
 
     extraEntities.forEach((ent, entIdx) => {
       if (!nodes.some((n) => n.id === ent.id)) {
-        const offsetAngle = angle + (entIdx - (extraEntities.length - 1) / 2) * 0.46;
-        const outerRx = Math.min(400, radiusX + 160);
-        const outerRy = Math.min(232, radiusY + 104);
+        const offsetAngle = angle + (entIdx - (extraEntities.length - 1) / 2) * 0.42;
+        const outerRx = Math.min(410, radiusX + 145);
+        const outerRy = Math.min(238, radiusY + 95);
         nodes.push({
           id: ent.id,
           label: ent.label,
@@ -450,8 +475,8 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
           status: 'open',
           source: `linked:${f.platform ?? f.type}`,
           url: ent.url,
-          x: clampCoord(centerX + Math.cos(offsetAngle) * outerRx, 85, 875),
-          y: clampCoord(centerY + Math.sin(offsetAngle) * outerRy, 36, 524),
+          x: clampCoord(centerX + Math.cos(offsetAngle) * outerRx, 82, 878),
+          y: clampCoord(centerY + Math.sin(offsetAngle) * outerRy, 34, 526),
         });
       }
       edges.push({
@@ -462,6 +487,33 @@ export function buildScanGraph(scan: ScanRecord, findings: StoredFinding[]): Sca
       });
     });
   });
+
+  // Gentle bounding-box relaxation pass so non-target boxes do not collide.
+  const minW = 148;
+  const minH = 50;
+  for (let pass = 0; pass < 14; pass += 1) {
+    for (let i = 1; i < nodes.length; i += 1) {
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const a = nodes[i];
+        const b = nodes[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const overlapX = minW - Math.abs(dx);
+        const overlapY = minH - Math.abs(dy);
+        if (overlapX > 0 && overlapY > 0) {
+          if (overlapY <= overlapX) {
+            const shift = (overlapY / 2 + 2) * (dy >= 0 ? 1 : -1);
+            a.y = clampCoord(a.y - shift, 28, 532);
+            b.y = clampCoord(b.y + shift, 28, 532);
+          } else {
+            const shift = (overlapX / 2 + 2) * (dx >= 0 ? 1 : -1);
+            a.x = clampCoord(a.x - shift, 78, 882);
+            b.x = clampCoord(b.x + shift, 78, 882);
+          }
+        }
+      }
+    }
+  }
 
   return { scanId: scan.id, nodes, edges };
 }

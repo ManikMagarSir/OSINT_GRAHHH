@@ -6,10 +6,18 @@ const PRESETS = [
   { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4.1-mini' },
   { label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
   { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  { label: 'Ollama (Local)', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.2' },
+  { label: 'Ollama (On this PC)', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.2' },
   { label: 'Ollama (Docker)', baseUrl: 'http://host.docker.internal:11434/v1', model: 'llama3.2' },
   { label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model' },
 ] as const;
+
+const CATEGORY_LABELS: Record<OsintToolInfo['category'], string> = {
+  dns: 'Website & email setup',
+  network: 'Server & hosting',
+  identity: 'Public profiles & leaks',
+  web: 'Web pages & history',
+  report: 'Saving findings',
+};
 
 interface AiSettingsViewProps {
   config: AiConfigView | null;
@@ -35,26 +43,34 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
+    if (!baseUrl.trim() || !model.trim()) {
+      setError('Pick a provider above or enter both the service address and model name first.');
+      return;
+    }
     setSaving(true);
     setError(null);
     setStatusMessage(null);
     try {
       const saved = await scanApi.saveAiConfig({
-        baseUrl,
-        model,
+        baseUrl: baseUrl.trim(),
+        model: model.trim(),
         apiKey: apiKey.trim() || undefined,
       });
       setApiKey('');
       onConfigChange(saved);
-      setStatusMessage(`Saved ${saved.model} on the server database. Your API key stays on the server.`);
+      setStatusMessage(`Connected ${saved.model}. Your API key is saved privately on this server.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save AI settings.');
+      setError(err instanceof Error ? err.message : 'Could not save AI Helper settings.');
     } finally {
       setSaving(false);
     }
   }
 
   async function handleTest() {
+    if (!baseUrl.trim()) {
+      setError('Choose a provider preset or enter a service address first.');
+      return;
+    }
     setTesting(true);
     setError(null);
     setStatusMessage(null);
@@ -71,7 +87,7 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
         setError(res.message);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Connection test failed.');
+      setError(err instanceof Error ? err.message : 'Connection check failed.');
     } finally {
       setTesting(false);
     }
@@ -86,70 +102,73 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
       setApiKey('');
       setAvailableModels([]);
       onConfigChange(cleared);
-      setStatusMessage('Removed saved AI configuration and key.');
+      setStatusMessage('AI Helper settings removed.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not remove AI settings.');
+      setError(err instanceof Error ? err.message : 'Could not remove AI Helper settings.');
     } finally {
       setRemoving(false);
     }
   }
 
   return (
-    <div className="space-y-10">
-      <section className="space-y-5">
-        <div className="space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">AI investigator</h1>
-          <p className="text-sm text-slate-400 max-w-3xl">
-            Connect any OpenAI-compatible API endpoint so the model can autonomously choose OSINT tools, follow leads, and save findings to the server database.
+    <div className="space-y-8">
+      <section className="rounded-3xl border border-[var(--color-border)] bg-white p-6 space-y-5">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+            AI Sidekick (Optional)
+          </h1>
+          <p className="text-sm text-slate-600 max-w-3xl leading-relaxed">
+            Quick lookups work right away with no AI key. If you want an AI Sidekick to automatically follow clues and write friendly plain-English summaries, connect your preferred AI service or local model below.
           </p>
         </div>
 
-        <form
-          onSubmit={handleSave}
-          className="border border-slate-800 bg-slate-900/50 p-6 space-y-5"
-        >
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <span className="text-slate-500">Presets:</span>
-            {PRESETS.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => {
-                  setBaseUrl(preset.baseUrl);
-                  setModel(preset.model);
-                  setStatusMessage(null);
-                  setError(null);
-                }}
-                className="font-mono text-slate-300 hover:text-emerald-400 transition-colors cursor-pointer"
-              >
-                {preset.label}
-              </button>
-            ))}
+        <form onSubmit={handleSave} noValidate className="space-y-5 pt-2 border-t border-slate-100">
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-slate-700">Quick-fill a popular service:</div>
+            <div className="flex flex-wrap items-center gap-2">
+              {PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    setBaseUrl(preset.baseUrl);
+                    setModel(preset.model);
+                    setStatusMessage(null);
+                    setError(null);
+                  }}
+                  className="min-h-[34px] px-3 py-1 rounded-xl border border-[var(--color-border)] bg-[#f5f6fb] hover:border-indigo-600 hover:bg-indigo-50/40 text-xs font-medium text-slate-800 transition-colors cursor-pointer"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <label className="space-y-1.5 block">
-              <span className="text-xs font-medium text-slate-300">API base URL</span>
+              <span className="text-xs font-semibold text-slate-800">Service web address</span>
               <input
                 type="url"
                 required
+                aria-invalid={Boolean(error && !baseUrl.trim())}
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder="https://api.openai.com/v1"
-                className="w-full h-10 px-3 bg-[#0b0f17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-xs font-mono text-slate-900 placeholder:text-slate-500"
               />
             </label>
 
             <label className="space-y-1.5 block">
-              <span className="text-xs font-medium text-slate-300">Model</span>
+              <span className="text-xs font-semibold text-slate-800">AI model name</span>
               <input
                 type="text"
                 required
+                aria-invalid={Boolean(error && !model.trim())}
                 list="ai-model-options"
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 placeholder="gpt-4.1-mini"
-                className="w-full h-10 px-3 bg-[#0b0f17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-xs font-mono text-slate-900 placeholder:text-slate-500"
               />
               {availableModels.length > 0 && (
                 <datalist id="ai-model-options">
@@ -163,9 +182,9 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
 
           <label className="space-y-1.5 block">
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-xs font-medium text-slate-300">API key</span>
+              <span className="text-xs font-semibold text-slate-800">API key (leave blank for local apps like Ollama)</span>
               {config?.hasApiKey && (
-                <span className="text-[11px] font-mono text-emerald-400">
+                <span className="text-xs font-semibold text-indigo-700">
                   Saved ({config.apiKeyPreview})
                 </span>
               )}
@@ -177,21 +196,21 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
               onChange={(e) => setApiKey(e.target.value)}
               placeholder={
                 config?.hasApiKey
-                  ? 'Leave blank to keep the saved key, or paste a new one'
-                  : 'Optional for local LLMs; sk-… stored server-side and never returned to browser'
+                  ? 'Leave blank to keep saved key, or paste new'
+                  : 'Paste API key (stays safely on server)'
               }
-              className="w-full h-10 px-3 bg-[#0b0f17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs font-mono text-slate-100 placeholder:text-slate-600"
+              className="w-full h-11 px-3.5 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-xs font-mono text-slate-900 placeholder:text-slate-500"
             />
           </label>
 
           {error && (
-            <div role="alert" className="border border-rose-500/40 bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-200">
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
               {error}
             </div>
           )}
 
           {statusMessage && (
-            <div role="status" className="border border-emerald-500/40 bg-emerald-950/30 px-3.5 py-2.5 text-xs text-emerald-200">
+            <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
               {statusMessage}
             </div>
           )}
@@ -200,18 +219,18 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="submit"
-                disabled={saving || !baseUrl.trim() || !model.trim()}
-                className="h-9 px-5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed"
+                disabled={saving}
+                className="min-h-[42px] px-5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
               >
-                {saving ? 'Saving…' : 'Save settings'}
+                {saving ? 'Saving…' : 'Save AI Sidekick'}
               </button>
               <button
                 type="button"
-                disabled={testing || !baseUrl.trim()}
+                disabled={testing}
                 onClick={handleTest}
-                className="h-9 px-4 border border-slate-700 hover:border-slate-500 disabled:text-slate-600 text-xs font-medium text-slate-200 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                className="min-h-[42px] px-4 rounded-xl border border-[var(--color-border)] bg-white hover:border-indigo-600 disabled:text-slate-400 text-xs font-medium text-slate-800 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
               >
-                {testing ? 'Testing…' : 'Test & fetch models'}
+                {testing ? 'Checking…' : 'Test connection'}
               </button>
             </div>
 
@@ -220,63 +239,55 @@ export function AiSettingsView({ config, tools, onConfigChange }: AiSettingsView
                 type="button"
                 disabled={removing}
                 onClick={handleRemove}
-                className="h-9 px-3 text-xs text-rose-400 hover:text-rose-300 transition-colors cursor-pointer"
+                className="min-h-[40px] px-3 text-xs font-medium text-rose-700 hover:text-rose-800 transition-colors cursor-pointer whitespace-nowrap"
               >
-                {removing ? 'Removing…' : 'Remove config'}
+                {removing ? 'Removing…' : 'Remove saved settings'}
               </button>
             )}
           </div>
 
-          <p className="text-[11px] text-slate-500 leading-relaxed">
-            For remote APIs, use HTTPS. API keys are saved only inside the server database and masked in API responses.
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Your key stays inside the app&apos;s private database and is never shared with third parties.
             {config?.allowLocalBaseUrl
-              ? ' Local & Docker-host HTTP endpoints (Ollama / LM Studio / host.docker.internal) work out of the box with no API key required.'
-              : ' Local HTTP AI endpoints are disabled on this server (ALLOW_LOCAL_AI_BASE_URL=false).'}
+              ? ' Local tools like Ollama and LM Studio work automatically with no API key.'
+              : ' Only encrypted HTTPS endpoints are enabled on this server.'}
           </p>
         </form>
       </section>
 
       <section className="space-y-3">
         <div className="space-y-1">
-          <h2 className="text-lg font-semibold tracking-tight text-slate-100">
-            OSINT tools available to the AI ({tools.length})
+          <h2 className="text-lg font-bold text-slate-900">
+            What AI Sidekick can look up ({tools.length} built-in checks)
           </h2>
-          <p className="text-xs text-slate-400">
-            Every tool validates inputs server-side, blocks private/internal networks, and reports blocked or timed-out probes as <span className="font-mono text-slate-300">unknown</span>.
+          <p className="text-sm text-slate-600">
+            Every check looks strictly at public internet records and never touches private networks or logins.
           </p>
         </div>
 
-        <div className="border border-slate-800 bg-slate-900/50 overflow-x-auto">
+        <div className="rounded-2xl border border-[var(--color-border)] bg-white overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-800 text-slate-400 font-medium">
+            <thead className="border-b border-[var(--color-border)] bg-[#f5f6fb] text-slate-700 font-semibold">
               <tr>
-                <th className="px-4 py-3">Tool</th>
-                <th className="px-4 py-3">Category</th>
-                <th className="px-4 py-3">Parameters</th>
-                <th className="px-4 py-3">What it does</th>
+                <th className="px-4 py-3">Area</th>
+                <th className="px-4 py-3">Check name</th>
+                <th className="px-4 py-3">What it looks up</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/80 align-top">
-              {tools.map((tool) => {
-                const props = Object.keys(tool.parameters.properties ?? {});
-                const required = new Set(tool.parameters.required ?? []);
-                return (
-                  <tr key={tool.name} className="hover:bg-slate-800/30 transition-colors">
-                    <td className="px-4 py-3 font-mono text-emerald-300 whitespace-nowrap">
-                      {tool.name}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-400 whitespace-nowrap">
-                      {tool.category}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-300 min-w-[160px]">
-                      {props.map((name) => (required.has(name) ? name : `${name}?`)).join(', ')}
-                    </td>
-                    <td className="px-4 py-3 text-slate-300 leading-relaxed min-w-[280px]">
-                      {tool.description}
-                    </td>
-                  </tr>
-                );
-              })}
+            <tbody className="divide-y divide-slate-100 align-top">
+              {tools.map((tool) => (
+                <tr key={tool.name} className="hover:bg-[#f5f6fb]/80 transition-colors">
+                  <td className="px-4 py-3 text-indigo-800 font-medium whitespace-nowrap">
+                    {CATEGORY_LABELS[tool.category] ?? tool.category}
+                  </td>
+                  <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
+                    {tool.name.replaceAll('_', ' ')}
+                  </td>
+                  <td className="px-4 py-3 text-slate-700 leading-relaxed min-w-[280px]">
+                    {tool.description}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
