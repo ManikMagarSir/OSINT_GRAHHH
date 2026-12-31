@@ -36,8 +36,14 @@ import { CaseDossierView } from './components/CaseDossierView';
 import { OsintMediaCards } from './components/OsintMediaCards';
 import { ScanGraphView } from './components/ScanGraphView';
 import { ScanHistoryView } from './components/ScanHistoryView';
+import { SetupGuideModal } from './components/SetupGuideModal';
 import { WaybackPanel } from './components/WaybackPanel';
 import { tryDetectScanInput, type ScanInputType } from './shared/detect';
+import {
+  markOnboardingCompleted,
+  readOnboardingCompleted,
+  shouldOpenOnboarding,
+} from './utils/onboarding';
 import {
   describeFindingForHumans,
   FRIENDLY_TARGET_PLACEHOLDERS,
@@ -86,6 +92,8 @@ const EVERYDAY_SCENARIOS: Array<{
   title: string;
   description: string;
   example: string;
+  iconBg: string;
+  iconText: string;
   icon: typeof Mail;
 }> = [
   {
@@ -94,6 +102,8 @@ const EVERYDAY_SCENARIOS: Array<{
     title: 'Check a friend’s (or your) email',
     description: 'See if an email leaked in old hacks, shows public profile photos, or popped up on sketchy paste pages.',
     example: 'me@example.com',
+    iconBg: 'bg-blue-50',
+    iconText: 'text-blue-600',
     icon: Mail,
   },
   {
@@ -102,6 +112,8 @@ const EVERYDAY_SCENARIOS: Array<{
     title: 'See where a username shows up',
     description: 'Find public accounts using that handle across 12+ social & community sites—plus old deleted pages.',
     example: 'octocat',
+    iconBg: 'bg-zinc-100',
+    iconText: 'text-zinc-900',
     icon: AtSign,
   },
   {
@@ -110,6 +122,8 @@ const EVERYDAY_SCENARIOS: Array<{
     title: 'Look up an unknown phone number',
     description: 'Check which country or region a number belongs to and where it is listed publicly on the web.',
     example: '+14155552671',
+    iconBg: 'bg-emerald-50',
+    iconText: 'text-emerald-700',
     icon: Phone,
   },
   {
@@ -118,6 +132,8 @@ const EVERYDAY_SCENARIOS: Array<{
     title: 'Peek behind any website link',
     description: 'Preview what a site looks like, spot linked sister domains, and see older saved snapshots.',
     example: 'example.com',
+    iconBg: 'bg-amber-50',
+    iconText: 'text-amber-700',
     icon: Globe,
   },
 ];
@@ -157,8 +173,19 @@ export default function App() {
   const [bulkResults, setBulkResults] = useState<BulkResultRow[]>([]);
   const [liveAi, setLiveAi] = useState<LiveAiState | null>(null);
   const [storageBackend, setStorageBackend] = useState<'sqlite' | 'postgres'>('sqlite');
+  const [showSetupModal, setShowSetupModal] = useState<boolean>(() =>
+    shouldOpenOnboarding({
+      search: typeof window !== 'undefined' ? window.location.search : '',
+      storedCompleted: readOnboardingCompleted(),
+    }),
+  );
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  function handleFinishSetup() {
+    markOnboardingCompleted();
+    setShowSetupModal(false);
+  }
 
   const detected = useMemo(
     () => tryDetectScanInput(query, forcedType === 'auto' ? undefined : forcedType),
@@ -647,12 +674,12 @@ export default function App() {
     <div className="min-h-screen bg-[var(--color-background)] text-[var(--color-foreground)]">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-xl focus:px-4 focus:py-2 focus:bg-indigo-700 focus:text-white focus:text-xs focus:font-semibold"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-xl focus:px-4 focus:py-2 focus:bg-zinc-950 focus:text-white focus:text-xs focus:font-semibold"
       >
         Skip to main content
       </a>
 
-      <header className="no-print border-b border-[var(--color-border)] bg-white">
+      <header className="no-print sticky top-0 z-30 border-b border-black/[0.06] bg-[#FAFAFA]/85 backdrop-blur-xl">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
@@ -661,7 +688,7 @@ export default function App() {
               setActive(null);
               setActiveDossier(null);
             }}
-            className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer py-1"
+            className="text-base sm:text-lg font-bold tracking-[-0.025em] font-[var(--font-display)] text-zinc-950 whitespace-nowrap shrink-0 cursor-pointer py-1"
           >
             Exposure Audit
           </button>
@@ -676,8 +703,8 @@ export default function App() {
               onClick={() => setNav('scanner')}
               className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'scanner'
-                  ? 'border-indigo-700 text-indigo-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-zinc-950 text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-950'
               }`}
             >
               Lookup
@@ -688,8 +715,8 @@ export default function App() {
               onClick={() => setNav('wayback')}
               className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'wayback'
-                  ? 'border-indigo-700 text-indigo-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-zinc-950 text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-950'
               }`}
             >
               Time Machine
@@ -703,8 +730,8 @@ export default function App() {
               }}
               className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'ai'
-                  ? 'border-indigo-700 text-indigo-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-zinc-950 text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-950'
               }`}
             >
               AI Sidekick
@@ -718,8 +745,8 @@ export default function App() {
               }}
               className={`min-h-[38px] px-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 nav === 'history'
-                  ? 'border-indigo-700 text-indigo-800 font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-zinc-950 text-zinc-950 font-semibold'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-950'
               }`}
             >
               My History
@@ -731,7 +758,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handlePrintPdf}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[38px] px-4 py-1.5 rounded-full text-xs font-semibold bg-zinc-950 hover:bg-zinc-800 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                 Save PDF
@@ -743,7 +770,7 @@ export default function App() {
                   setNav('scanner');
                   requestAnimationFrame(() => inputRef.current?.focus());
                 }}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[38px] px-4 py-1.5 rounded-full text-xs font-semibold bg-zinc-950 hover:bg-zinc-800 text-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Search className="h-3.5 w-3.5" aria-hidden="true" />
                 Look Up
@@ -761,18 +788,20 @@ export default function App() {
         {nav === 'scanner' && (
           <>
             <section
-              className={`rounded-2xl sm:rounded-3xl border border-[var(--color-border)] bg-white ${
-                active && !bulkMode ? 'p-3 sm:p-5 sm:space-y-3' : 'p-4 sm:p-10 space-y-4 sm:space-y-6'
-              }`}
+              className={
+                active && !bulkMode
+                  ? 'rounded-2xl border border-black/[0.08] bg-white shadow-xs p-2.5 sm:p-3.5'
+                  : 'pt-2 sm:pt-8 pb-1 sm:pb-2 space-y-5 sm:space-y-7'
+              }
             >
               {(!active || bulkMode) && (
-                <div className="space-y-2 max-w-3xl">
-                  <h1 className="text-2xl sm:text-5xl font-bold tracking-tight text-slate-900 text-balance">
+                <div className="space-y-2.5 sm:space-y-3 max-w-3xl sm:mx-auto sm:text-center">
+                  <h1 className="text-[1.85rem] leading-[1.1] sm:text-5xl sm:leading-[1.06] font-bold tracking-[-0.03em] text-zinc-950 text-balance">
                     See what&apos;s out there about someone — in seconds.
                   </h1>
-                  <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
+                  <p className="text-sm sm:text-base text-zinc-600 leading-relaxed max-w-2xl sm:mx-auto">
                     <span className="sm:hidden">
-                      Check a friend&apos;s email for leaks, trace a username, or peek behind any website.
+                      Check a friend&apos;s email for leaks, trace a username, or peek behind any link.
                     </span>
                     <span className="hidden sm:inline">
                       Check a friend&apos;s email for old data leaks, see if a username pops up on sketchy sites, look up a random phone number, or see what strangers can find about you.
@@ -781,104 +810,120 @@ export default function App() {
                 </div>
               )}
 
-              <form onSubmit={handleSubmit} className={active && !bulkMode ? 'sm:space-y-2.5' : 'space-y-3 sm:space-y-4'} noValidate>
+              <form
+                onSubmit={handleSubmit}
+                className={
+                  active && !bulkMode
+                    ? 'sm:space-y-2'
+                    : 'max-w-4xl mx-auto space-y-3'
+                }
+                noValidate
+              >
                 {!bulkMode ? (
-                  <>
-                    <div className={active ? 'flex items-center gap-2' : 'flex flex-col sm:flex-row gap-2.5'}>
-                      <div className="relative flex-1 min-w-0">
-                        <Search
-                          className="h-4 w-4 text-slate-400 absolute left-3.5 sm:left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-                          aria-hidden="true"
-                        />
-                        <input
-                          ref={inputRef}
-                          id="scan-target-input"
-                          type="text"
-                          aria-label="Enter an email, username, phone number, or website"
-                          aria-invalid={Boolean(error)}
-                          value={query}
-                          onChange={(e) => {
-                            setQuery(e.target.value);
-                            if (error) setError(null);
-                          }}
-                          placeholder={FRIENDLY_TARGET_PLACEHOLDERS[forcedType]}
-                          autoFocus={!active}
-                          className="w-full h-11 sm:h-12 pl-10 sm:pl-11 pr-3.5 sm:pr-4 rounded-xl sm:rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-sm text-slate-900 placeholder:text-slate-500"
-                        />
-                      </div>
+                  <div
+                    className={
+                      active
+                        ? 'flex items-center gap-2'
+                        : 'rounded-2xl border border-black/[0.09] bg-white shadow-[0_14px_40px_-14px_rgba(0,0,0,0.09)] p-2 sm:p-2 flex flex-col sm:flex-row sm:items-center gap-2'
+                    }
+                  >
+                    <div className="relative flex-1 min-w-0">
+                      <Search
+                        className="h-4 w-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        ref={inputRef}
+                        id="scan-target-input"
+                        type="text"
+                        aria-label="Enter an email, username, phone number, or website"
+                        aria-invalid={Boolean(error)}
+                        value={query}
+                        onChange={(e) => {
+                          setQuery(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder={FRIENDLY_TARGET_PLACEHOLDERS[forcedType]}
+                        autoFocus={!active}
+                        className={`w-full h-11 pl-10 pr-3.5 rounded-xl text-sm text-zinc-950 placeholder:text-zinc-500 transition-colors ${
+                          active
+                            ? 'bg-zinc-100/80 border border-transparent focus:bg-white focus:border-zinc-900'
+                            : 'bg-zinc-100/70 sm:bg-transparent border border-transparent focus:bg-white sm:focus:bg-transparent focus:border-zinc-900 sm:focus:border-transparent'
+                        }`}
+                      />
+                    </div>
 
-                      <div className={active ? 'flex items-center gap-2 shrink-0' : 'flex items-center gap-2 sm:contents'}>
-                        <select
-                          aria-label="What are you checking?"
-                          value={forcedType}
-                          onChange={(e) => setForcedType(e.target.value as ScanInputType | 'auto')}
-                          className={`${
-                            active ? 'hidden sm:block' : 'w-28 sm:w-auto'
-                          } h-11 sm:h-12 px-3 sm:px-3.5 rounded-xl sm:rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer`}
-                        >
-                          {TARGET_TYPE_OPTIONS.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-
-                        <button
-                          type="submit"
-                          disabled={scanning}
-                          className={`${
-                            active ? 'px-4 sm:px-6' : 'flex-1 sm:flex-none px-5 sm:px-6'
-                          } h-11 sm:h-12 rounded-xl sm:rounded-2xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed`}
-                        >
-                          {scanning && scanningMode === 'passive'
-                            ? 'Checking…'
-                            : active
-                              ? 'Search'
-                              : 'Look It Up'}
-                        </button>
-                      </div>
+                    <div className={active ? 'flex items-center gap-2 shrink-0' : 'flex items-center gap-2 sm:contents'}>
+                      <select
+                        aria-label="What are you checking?"
+                        value={forcedType}
+                        onChange={(e) => setForcedType(e.target.value as ScanInputType | 'auto')}
+                        className={`${
+                          active ? 'hidden sm:block' : 'w-28 sm:w-auto'
+                        } h-11 px-3 rounded-xl bg-zinc-100 hover:bg-zinc-200/70 border border-transparent text-xs font-semibold text-zinc-800 shrink-0 cursor-pointer transition-colors`}
+                      >
+                        {TARGET_TYPE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
 
                       <button
-                        type="button"
+                        type="submit"
                         disabled={scanning}
-                        onClick={() =>
-                          executeScan(query, forcedType === 'auto' ? undefined : forcedType, 'ai')
-                        }
                         className={`${
-                          aiConfig?.configured ? 'inline-flex' : 'hidden sm:inline-flex'
-                        } h-11 sm:h-12 px-5 rounded-xl sm:rounded-2xl bg-white hover:bg-indigo-50/70 border border-[var(--color-border)] hover:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-400 text-slate-800 text-sm font-semibold transition-colors items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed`}
+                          active ? 'px-4 sm:px-5' : 'flex-1 sm:flex-none px-5 sm:px-6'
+                        } h-11 rounded-xl bg-zinc-950 hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-500 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed`}
                       >
-                        <Sparkles className="h-4 w-4 text-indigo-700" aria-hidden="true" />
-                        {scanning && scanningMode === 'ai' ? 'Digging…' : 'Ask AI Sidekick'}
+                        {scanning && scanningMode === 'passive'
+                          ? 'Checking…'
+                          : active
+                            ? 'Search'
+                            : 'Look It Up'}
                       </button>
                     </div>
-                  </>
+
+                    <button
+                      type="button"
+                      disabled={scanning}
+                      onClick={() =>
+                        executeScan(query, forcedType === 'auto' ? undefined : forcedType, 'ai')
+                      }
+                      className={`${
+                        aiConfig?.configured ? 'inline-flex' : 'hidden sm:inline-flex'
+                      } h-11 px-4 rounded-xl bg-zinc-100 hover:bg-zinc-200/75 disabled:bg-zinc-100 disabled:text-zinc-400 text-zinc-900 text-sm font-semibold transition-colors items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed`}
+                    >
+                      <Sparkles className="h-4 w-4 text-blue-600" aria-hidden="true" />
+                      {scanning && scanningMode === 'ai' ? 'Digging…' : 'Ask AI'}
+                    </button>
+                  </div>
                 ) : (
-                  <div className="space-y-3">
+                  <div className="rounded-2xl border border-black/[0.09] bg-white shadow-[0_14px_40px_-14px_rgba(0,0,0,0.09)] p-4 space-y-3">
                     <textarea
                       aria-label="Enter multiple emails, usernames, or websites, one per line"
                       rows={4}
                       value={bulkText}
                       onChange={(e) => setBulkText(e.target.value)}
                       placeholder={'friend@example.com\noctocat\nexample.com'}
-                      className="w-full p-4 rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 text-sm font-mono text-slate-900 placeholder:text-slate-500"
+                      className="w-full p-3.5 rounded-xl bg-zinc-100/80 border border-transparent focus:bg-white focus:border-zinc-900 text-sm font-mono text-zinc-950 placeholder:text-zinc-500"
                     />
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <button
                         type="button"
                         onClick={() => setBulkMode(false)}
-                        className="min-h-[36px] text-xs font-semibold text-indigo-700 hover:text-indigo-800 cursor-pointer"
+                        className="min-h-[36px] text-xs font-semibold text-zinc-700 hover:text-zinc-950 cursor-pointer"
                       >
                         ← Back to single search box
                       </button>
                       <div className="flex flex-wrap items-center gap-2.5">
-                        <span className="text-xs text-slate-600 tabular-nums">
+                        <span className="text-xs text-zinc-600 tabular-nums">
                           {Math.min(bulkLines.length, MAX_BULK_TARGETS)} / {MAX_BULK_TARGETS} items
                         </span>
                         <button
                           type="submit"
                           disabled={scanning}
-                          className="min-h-[40px] px-5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-semibold cursor-pointer disabled:cursor-not-allowed transition-colors"
+                          className="min-h-[40px] px-5 rounded-xl bg-zinc-950 hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-500 text-white text-xs font-semibold cursor-pointer disabled:cursor-not-allowed transition-colors"
                         >
                           Look Up All
                         </button>
@@ -886,9 +931,9 @@ export default function App() {
                           type="button"
                           disabled={scanning}
                           onClick={() => executeBulkScan('ai')}
-                          className="min-h-[40px] px-4 rounded-xl border border-[var(--color-border)] bg-white hover:border-indigo-600 disabled:text-slate-400 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                          className="min-h-[40px] px-4 rounded-xl bg-zinc-100 hover:bg-zinc-200/80 disabled:text-zinc-400 text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors"
                         >
-                          <Sparkles className="h-3.5 w-3.5 text-indigo-700" aria-hidden="true" />
+                          <Sparkles className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
                           Ask AI on All
                         </button>
                       </div>
@@ -899,7 +944,7 @@ export default function App() {
                 <div
                   className={`${
                     active && !bulkMode ? 'hidden sm:flex' : 'flex'
-                  } flex-wrap items-center justify-between gap-2.5 sm:gap-3 pt-1 text-xs text-slate-600`}
+                  } flex-wrap items-center justify-between gap-2.5 sm:gap-3 px-1 text-xs text-zinc-600`}
                 >
                   <div className="space-y-1">
                     <div>
@@ -907,47 +952,55 @@ export default function App() {
                         <span>Put one email, username, phone, or website on each line (up to {MAX_BULK_TARGETS}).</span>
                       ) : detected ? (
                         <span>
-                          Looks like a <strong className="text-slate-900">{friendlyTargetTypeLabel(detected.type)}</strong>
+                          Looks like a <strong className="text-zinc-950">{friendlyTargetTypeLabel(detected.type)}</strong>
                           <span className="hidden sm:inline">
                             <span aria-hidden="true"> · </span>
                             {TYPE_DESCRIPTIONS[detected.type]}
                           </span>
                         </span>
                       ) : (
-                        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
                           <span className="hidden sm:inline">Auto-detects what you type · Public info only ·</span>
                           <span className="sm:hidden">Public info only ·</span>
                           <button
                             type="button"
                             onClick={() => setBulkMode(true)}
-                            className="inline-flex items-center gap-1 font-semibold text-indigo-700 hover:text-indigo-800 cursor-pointer"
+                            className="inline-flex items-center gap-1 font-semibold text-zinc-900 hover:text-blue-600 cursor-pointer transition-colors"
                           >
                             <List className="h-3 w-3 shrink-0" aria-hidden="true" />
                             <span className="underline underline-offset-2">Check several at once</span>
+                          </button>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => setShowSetupModal(true)}
+                            className="font-medium text-zinc-600 hover:text-zinc-950 underline underline-offset-2 cursor-pointer transition-colors"
+                          >
+                            Setup guide
                           </button>
                         </span>
                       )}
                     </div>
                     <div className="hidden sm:block">
                       {aiConfig?.configured ? (
-                        <span className="text-slate-600">
-                          AI Sidekick connected (<span className="font-semibold text-indigo-800">{aiConfig.model}</span>)
+                        <span className="text-zinc-600">
+                          AI Sidekick ready (<span className="font-semibold text-zinc-900">{aiConfig.model}</span>)
                         </span>
                       ) : (
                         <button
                           type="button"
                           onClick={() => setNav('ai')}
-                          className="text-left text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer"
+                          className="text-left text-zinc-500 hover:text-zinc-900 transition-colors cursor-pointer"
                         >
-                          Want the AI Sidekick to investigate and explain clues automatically? Connect it in the AI Sidekick tab.
+                          Want AI to investigate clues automatically? Connect an API key in AI Sidekick.
                         </button>
                       )}
                     </div>
                   </div>
 
                   {!bulkMode && (
-                    <div className="hidden sm:flex flex-wrap items-center gap-2">
-                      <span className="text-slate-500">Try an example:</span>
+                    <div className="hidden sm:flex flex-wrap items-center gap-1.5">
+                      <span className="text-zinc-500 mr-0.5">Try:</span>
                       {['me@example.com', 'octocat', 'example.com', '+14155552671'].map((sample) => (
                         <button
                           key={sample}
@@ -957,7 +1010,7 @@ export default function App() {
                             setForcedType('auto');
                             if (error) setError(null);
                           }}
-                          className="px-2.5 py-1 rounded-lg bg-[#f5f6fb] hover:bg-indigo-50 font-mono text-slate-800 hover:text-indigo-800 transition-colors cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-white border border-black/[0.08] hover:border-black/25 font-mono text-[11px] text-zinc-800 transition-colors cursor-pointer"
                         >
                           {sample}
                         </button>
@@ -1037,7 +1090,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => handleOpenScan(row.scanId!)}
-                              className="text-indigo-700 hover:text-indigo-800 font-semibold cursor-pointer"
+                              className="text-zinc-900 hover:text-blue-600 underline underline-offset-2 font-semibold cursor-pointer"
                             >
                               Open story
                             </button>
@@ -1051,13 +1104,13 @@ export default function App() {
             )}
 
             {scanning && liveAi && (
-              <section className="rounded-2xl border border-[var(--color-border)] bg-white p-6 space-y-4">
+              <section className="rounded-2xl border border-black/[0.08] bg-white p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-1">
-                    <div className="text-base font-semibold text-slate-900">
-                      AI Sidekick is checking <span className="font-mono text-indigo-700">{query.trim()}</span>
+                    <div className="text-base font-semibold text-zinc-950">
+                      AI Sidekick is checking <span className="font-mono text-blue-600">{query.trim()}</span>
                     </div>
-                    <div className="text-xs text-slate-600 tabular-nums">
+                    <div className="text-xs text-zinc-600 tabular-nums">
                       Step {liveAi.step || 1} of {liveAi.maxSteps} ·{' '}
                       {liveAi.phase === 'tool' && liveAi.activeTool
                         ? `Checking ${liveAi.activeTool.replaceAll('_', ' ')}…`
@@ -1077,14 +1130,14 @@ export default function App() {
                 </div>
 
                 {liveAi.trace.length > 0 && (
-                  <div className="border-t border-slate-200 pt-3 space-y-2 max-h-56 overflow-y-auto text-xs">
+                  <div className="border-t border-zinc-200 pt-3 space-y-2 max-h-56 overflow-y-auto text-xs">
                     {liveAi.trace.map((entry, idx) => (
                       <div key={`${entry.step}-${entry.tool}-${idx}`} className="flex items-baseline gap-3">
-                        <span className="text-slate-500 tabular-nums w-14 shrink-0">Step {entry.step}</span>
-                        <span className="font-medium text-indigo-800 shrink-0">
+                        <span className="text-zinc-500 tabular-nums w-14 shrink-0">Step {entry.step}</span>
+                        <span className="font-medium text-zinc-900 shrink-0">
                           {entry.tool.replaceAll('_', ' ')}
                         </span>
-                        <span className="text-slate-600 truncate flex-1">{entry.summary}</span>
+                        <span className="text-zinc-600 truncate flex-1">{entry.summary}</span>
                         <span className={entry.ok ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
                           {entry.ok ? 'Done' : 'Partial'}
                         </span>
@@ -1096,7 +1149,7 @@ export default function App() {
             )}
 
             {scanning && !liveAi && bulkResults.length === 0 && (
-              <div className="rounded-2xl border border-[var(--color-border)] bg-white p-8 text-center text-sm text-slate-700">
+              <div className="rounded-2xl border border-black/[0.08] bg-white p-8 text-center text-sm text-zinc-700">
                 Checking public profiles, data leaks, and web archives…
               </div>
             )}
@@ -1104,8 +1157,10 @@ export default function App() {
             {!scanning && !active && (
               <section aria-label="Popular things you can look up" className="space-y-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h2 className="text-base sm:text-lg font-bold text-slate-900">What do you want to check?</h2>
-                  <span className="hidden sm:inline text-xs text-slate-600">
+                  <h2 className="text-base sm:text-lg font-bold tracking-[-0.02em] text-zinc-950">
+                    What do you want to check?
+                  </h2>
+                  <span className="hidden sm:inline text-xs text-zinc-500">
                     Pick one to set up the search bar, or type anything above
                   </span>
                 </div>
@@ -1123,23 +1178,23 @@ export default function App() {
                           setError(null);
                           requestAnimationFrame(() => inputRef.current?.focus());
                         }}
-                        className={`text-left rounded-2xl border p-3.5 sm:p-5 flex flex-col gap-2 sm:gap-2.5 transition-all cursor-pointer ${
+                        className={`text-left rounded-2xl border p-3.5 sm:p-5 flex flex-col gap-2.5 transition-all duration-200 cursor-pointer ${
                           isPicked
-                            ? 'border-indigo-600 bg-indigo-50/40 ring-2 ring-indigo-600/15'
-                            : 'border-[var(--color-border)] bg-white hover:border-indigo-400 hover:bg-slate-50/60'
+                            ? 'border-zinc-950 bg-white ring-2 ring-zinc-950/10 shadow-[0_10px_28px_-10px_rgba(0,0,0,0.1)]'
+                            : 'border-black/[0.08] bg-white hover:border-black/25 hover:shadow-[0_10px_28px_-10px_rgba(0,0,0,0.08)] hover:-translate-y-0.5'
                         }`}
                       >
-                        <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center shrink-0">
+                        <div className={`w-9 h-9 rounded-xl ${item.iconBg} ${item.iconText} flex items-center justify-center shrink-0`}>
                           <Icon className="h-4 w-4" aria-hidden="true" />
                         </div>
-                        <div className="text-sm font-bold text-slate-900">
+                        <div className="text-sm font-bold text-zinc-950 tracking-[-0.01em]">
                           <span className="sm:hidden">{item.shortTitle}</span>
                           <span className="hidden sm:inline">{item.title}</span>
                         </div>
-                        <p className="hidden sm:block text-xs text-slate-600 leading-relaxed flex-1">
+                        <p className="hidden sm:block text-xs text-zinc-600 leading-relaxed flex-1">
                           {item.description}
                         </p>
-                        <div className="text-[11px] sm:text-xs font-mono text-indigo-700 sm:pt-1 mt-auto truncate">
+                        <div className="text-[11px] sm:text-xs font-mono text-zinc-500 sm:pt-1 mt-auto truncate">
                           e.g. {item.example}
                         </div>
                       </button>
@@ -1151,10 +1206,10 @@ export default function App() {
 
             {!scanning && active && humanSummary && (
               <section className="space-y-4 sm:space-y-6">
-                <div className="rounded-2xl sm:rounded-3xl border border-[var(--color-border)] bg-white p-4 sm:p-6 space-y-4 sm:space-y-5">
+                <div className="rounded-2xl sm:rounded-3xl border border-black/[0.08] bg-white p-4 sm:p-6 space-y-4 sm:space-y-5">
                   <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3 sm:gap-4">
                     <div className="space-y-1 min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-indigo-700">
+                      <div className="text-xs font-semibold text-blue-600">
                         {friendlyTargetTypeLabel(active.scan.inputType)} lookup
                         <span aria-hidden="true"> · </span>
                         {active.scan.mode === 'ai' ? `AI Sidekick (${active.ai?.model ?? 'assistant'})` : 'Quick check'}
@@ -1163,11 +1218,11 @@ export default function App() {
                           {new Date(active.scan.startedAt).toLocaleString()}
                         </span>
                       </div>
-                      <h2 className="text-xl sm:text-2xl font-bold text-slate-900 wrap-anywhere">
+                      <h2 className="text-xl sm:text-2xl font-bold tracking-[-0.02em] text-zinc-950 wrap-anywhere">
                         <span className="font-mono">{active.scan.inputValue}</span>
                       </h2>
-                      <p className="text-xs sm:text-sm text-slate-700">
-                        <strong className="font-semibold text-slate-900">{humanSummary.headline}.</strong>{' '}
+                      <p className="text-xs sm:text-sm text-zinc-700">
+                        <strong className="font-semibold text-zinc-950">{humanSummary.headline}.</strong>{' '}
                         <span className="hidden sm:inline">{humanSummary.subtitle}</span>
                       </p>
                     </div>
@@ -1177,7 +1232,7 @@ export default function App() {
                         type="button"
                         disabled={exporting}
                         onClick={handleExportMarkdown}
-                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--color-border)] bg-white hover:border-indigo-600 text-slate-700 hover:text-indigo-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-slate-400 transition-colors"
+                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium border border-black/[0.09] bg-white hover:border-black/30 text-zinc-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-zinc-400 transition-colors"
                       >
                         <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span className="sm:hidden">Summary</span>
@@ -1187,7 +1242,7 @@ export default function App() {
                         type="button"
                         disabled={exporting}
                         onClick={handleExportJson}
-                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--color-border)] bg-white hover:border-indigo-600 text-slate-700 hover:text-indigo-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-slate-400 transition-colors"
+                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium border border-black/[0.09] bg-white hover:border-black/30 text-zinc-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:text-zinc-400 transition-colors"
                       >
                         <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span>Full File</span>
@@ -1203,7 +1258,7 @@ export default function App() {
                             activeDossier?.caseRecord.id ?? active.scan.caseId,
                           )
                         }
-                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-[#f5f6fb] hover:bg-slate-200/80 text-slate-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-zinc-950 hover:bg-zinc-800 text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                       >
                         <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span className="sm:hidden">Refresh</span>
@@ -1212,28 +1267,28 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 pt-2 border-t border-slate-100">
-                    <div className="rounded-2xl bg-rose-50/80 border border-rose-200/80 px-3.5 sm:px-4 py-2.5 sm:py-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 pt-2 border-t border-zinc-100">
+                    <div className="rounded-2xl bg-rose-50/70 border border-rose-200/70 px-3.5 sm:px-4 py-2.5 sm:py-3">
                       <div className="text-xs font-semibold text-rose-800">Watch out</div>
-                      <div className="text-xl sm:text-2xl font-bold text-rose-900 tabular-nums mt-0.5">
+                      <div className="text-xl sm:text-2xl font-bold text-rose-950 tabular-nums mt-0.5 font-[var(--font-display)]">
                         {humanSummary.needsAttention}
                       </div>
                     </div>
-                    <div className="rounded-2xl bg-amber-50/80 border border-amber-200/80 px-3.5 sm:px-4 py-2.5 sm:py-3">
+                    <div className="rounded-2xl bg-amber-50/70 border border-amber-200/70 px-3.5 sm:px-4 py-2.5 sm:py-3">
                       <div className="text-xs font-semibold text-amber-800">Worth a peek</div>
-                      <div className="text-xl sm:text-2xl font-bold text-amber-900 tabular-nums mt-0.5">
+                      <div className="text-xl sm:text-2xl font-bold text-amber-950 tabular-nums mt-0.5 font-[var(--font-display)]">
                         {humanSummary.worthChecking}
                       </div>
                     </div>
-                    <div className="rounded-2xl bg-emerald-50/80 border border-emerald-200/80 px-3.5 sm:px-4 py-2.5 sm:py-3">
+                    <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200/70 px-3.5 sm:px-4 py-2.5 sm:py-3">
                       <div className="text-xs font-semibold text-emerald-800">Sorted out</div>
-                      <div className="text-xl sm:text-2xl font-bold text-emerald-900 tabular-nums mt-0.5">
+                      <div className="text-xl sm:text-2xl font-bold text-emerald-950 tabular-nums mt-0.5 font-[var(--font-display)]">
                         {humanSummary.handled}
                       </div>
                     </div>
-                    <div className="rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)] px-3.5 sm:px-4 py-2.5 sm:py-3">
-                      <div className="text-xs font-semibold text-slate-600">Total clues</div>
-                      <div className="text-xl sm:text-2xl font-bold text-slate-900 tabular-nums mt-0.5">
+                    <div className="rounded-2xl bg-zinc-100/80 border border-black/[0.06] px-3.5 sm:px-4 py-2.5 sm:py-3">
+                      <div className="text-xs font-semibold text-zinc-600">Total clues</div>
+                      <div className="text-xl sm:text-2xl font-bold text-zinc-950 tabular-nums mt-0.5 font-[var(--font-display)]">
                         {humanSummary.total}
                       </div>
                     </div>
@@ -1243,7 +1298,7 @@ export default function App() {
                     <div
                       role="tablist"
                       aria-label="Result sections"
-                      className="inline-flex flex-nowrap sm:flex-wrap items-center gap-1 p-1 rounded-2xl bg-[#f5f6fb] border border-[var(--color-border)]"
+                      className="inline-flex flex-nowrap sm:flex-wrap items-center gap-1 p-1 rounded-2xl bg-zinc-100 border border-black/[0.06]"
                     >
                       {(
                         [
@@ -1281,8 +1336,8 @@ export default function App() {
                           onClick={() => setResultTab(id)}
                           className={`min-h-[36px] px-3 sm:px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                             resultTab === id
-                              ? 'bg-white text-slate-900 font-semibold shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
+                              ? 'bg-white text-zinc-950 font-semibold shadow-xs'
+                              : 'text-zinc-600 hover:text-zinc-950'
                           }`}
                         >
                           {label}
@@ -1293,17 +1348,17 @@ export default function App() {
                 </div>
 
                 {active.ai && (
-                  <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-6 space-y-2">
+                  <div className="rounded-2xl border border-blue-200/80 bg-blue-50/50 p-6 space-y-2">
                     <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-900">
-                        <Sparkles className="h-3.5 w-3.5 text-indigo-700" aria-hidden="true" />
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-950">
+                        <Sparkles className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
                         What AI Sidekick found
                       </span>
-                      <span className="text-slate-600 tabular-nums">
+                      <span className="text-zinc-600 tabular-nums">
                         {active.ai.model} · {active.ai.steps} step{active.ai.steps === 1 ? '' : 's'}
                       </span>
                     </div>
-                    <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap wrap-anywhere">
+                    <p className="text-sm text-zinc-800 leading-relaxed whitespace-pre-wrap wrap-anywhere">
                       {active.ai.summary}
                     </p>
                   </div>
@@ -1391,7 +1446,7 @@ export default function App() {
                         <div
                           role="group"
                           aria-label="Filter clues"
-                          className="inline-flex flex-nowrap sm:flex-wrap items-center gap-1 p-1 rounded-2xl bg-[#eef0f7] border border-[var(--color-border)]"
+                          className="inline-flex flex-nowrap sm:flex-wrap items-center gap-1 p-1 rounded-2xl bg-zinc-100 border border-black/[0.08]"
                         >
                           {(
                             [
@@ -1410,8 +1465,8 @@ export default function App() {
                               onClick={() => setFilter(key)}
                               className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                                 filter === key
-                                  ? 'bg-white text-slate-900 font-semibold shadow-xs'
-                                  : 'text-slate-600 hover:text-slate-900'
+                                  ? 'bg-white text-zinc-950 font-semibold shadow-xs'
+                                  : 'text-zinc-600 hover:text-zinc-950'
                               }`}
                             >
                               {label}
@@ -1426,12 +1481,12 @@ export default function App() {
                         value={searchText}
                         onChange={(e) => setSearchText(e.target.value)}
                         placeholder="Search clues…"
-                        className="h-10 px-3.5 rounded-xl bg-white border border-[var(--color-border)] focus:border-indigo-600 text-xs text-slate-900 placeholder:text-slate-500 w-full sm:w-64"
+                        className="h-10 px-3.5 rounded-xl bg-white border border-black/[0.09] focus:border-zinc-900 text-xs text-zinc-950 placeholder:text-zinc-500 w-full sm:w-64"
                       />
                     </div>
 
                     {filteredFindings.length === 0 ? (
-                      <div className="rounded-2xl border border-[var(--color-border)] bg-white p-10 text-center text-sm text-slate-600">
+                      <div className="rounded-2xl border border-black/[0.08] bg-white p-10 text-center text-sm text-zinc-600">
                         No clues match this filter. Try clicking &ldquo;Everything&rdquo; above.
                       </div>
                     ) : (
@@ -1450,7 +1505,7 @@ export default function App() {
                               className={`rounded-2xl border bg-white p-5 space-y-4 ${
                                 human.urgencyTone === 'danger' && !isHandled
                                   ? 'border-rose-200'
-                                  : 'border-[var(--color-border)]'
+                                  : 'border-black/[0.08]'
                               }`}
                             >
                               <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
@@ -1469,62 +1524,62 @@ export default function App() {
                                     ) : (
                                       <span
                                         className={`inline-flex items-center gap-1 font-medium ${
-                                          human.urgencyTone === 'warning' ? 'text-amber-700' : 'text-slate-600'
+                                          human.urgencyTone === 'warning' ? 'text-amber-700' : 'text-zinc-600'
                                         }`}
                                       >
                                         <Info className="h-3.5 w-3.5" aria-hidden="true" />
                                         {human.urgencyLabel}
                                       </span>
                                     )}
-                                    <span aria-hidden="true" className="text-slate-300">·</span>
-                                    <span className="text-slate-600 font-medium">{human.category}</span>
+                                    <span aria-hidden="true" className="text-zinc-300">·</span>
+                                    <span className="text-zinc-600 font-medium">{human.category}</span>
                                     {f.platform && (
                                       <>
-                                        <span aria-hidden="true" className="text-slate-300">·</span>
-                                        <span className="text-slate-600">{f.platform}</span>
+                                        <span aria-hidden="true" className="text-zinc-300">·</span>
+                                        <span className="text-zinc-600">{f.platform}</span>
                                       </>
                                     )}
                                   </div>
 
-                                  <h3 className="text-base font-bold text-slate-900">{human.title}</h3>
+                                  <h3 className="text-base font-bold text-zinc-950">{human.title}</h3>
 
-                                  <p className="text-sm text-slate-700 leading-relaxed">{human.plainSummary}</p>
+                                  <p className="text-sm text-zinc-700 leading-relaxed">{human.plainSummary}</p>
 
-                                  <div className="rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] px-3.5 py-2.5 text-xs space-y-1">
-                                    <div className="text-slate-500 font-medium">What was spotted</div>
+                                  <div className="rounded-xl bg-zinc-100/80 border border-black/[0.06] px-3.5 py-2.5 text-xs space-y-1">
+                                    <div className="text-zinc-500 font-medium">What was spotted</div>
                                     {f.url ? (
                                       <a
                                         href={f.url}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        className="font-mono text-indigo-700 hover:text-indigo-800 underline underline-offset-2 wrap-anywhere inline-flex items-center gap-1"
+                                        className="font-mono text-blue-600 hover:text-blue-700 underline underline-offset-2 wrap-anywhere inline-flex items-center gap-1"
                                       >
                                         <span>{f.value}</span>
                                         <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                                       </a>
                                     ) : (
-                                      <div className="font-mono text-slate-900 wrap-anywhere">{f.value}</div>
+                                      <div className="font-mono text-zinc-950 wrap-anywhere">{f.value}</div>
                                     )}
                                   </div>
 
-                                  <p className="text-xs text-slate-700 leading-relaxed">
-                                    <strong className="font-semibold text-slate-900">What you can do:</strong>{' '}
+                                  <p className="text-xs text-zinc-700 leading-relaxed">
+                                    <strong className="font-semibold text-zinc-950">What you can do:</strong>{' '}
                                     {human.actionAdvice}
                                   </p>
 
-                                  <details className="text-xs text-slate-600 pt-1">
-                                    <summary className="cursor-pointer hover:text-slate-900 font-medium select-none">
+                                  <details className="text-xs text-zinc-600 pt-1">
+                                    <summary className="cursor-pointer hover:text-zinc-950 font-medium select-none">
                                       Technical detail
                                     </summary>
-                                    <div className="mt-2 font-mono text-[11px] text-slate-700 bg-[#f5f6fb] border border-[var(--color-border)] rounded-xl p-3 space-y-1 wrap-anywhere">
+                                    <div className="mt-2 font-mono text-[11px] text-zinc-700 bg-zinc-100/80 border border-black/[0.06] rounded-xl p-3 space-y-1 wrap-anywhere">
                                       <div>Signal: {f.type} · Source: {f.source}</div>
                                       {f.evidence && <div>Evidence: {f.evidence}</div>}
                                     </div>
                                   </details>
                                 </div>
 
-                                <div className="lg:w-64 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-100 pt-3 lg:pt-0 lg:pl-5 space-y-2">
-                                  <div className="text-xs font-semibold text-slate-800">Mark this clue</div>
+                                <div className="lg:w-64 shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-100 pt-3 lg:pt-0 lg:pl-5 space-y-2">
+                                  <div className="text-xs font-semibold text-zinc-800">Mark this clue</div>
                                   <div className="flex items-center gap-2">
                                     <select
                                       aria-label={`Progress status for ${human.title}`}
@@ -1538,7 +1593,7 @@ export default function App() {
                                           },
                                         }))
                                       }
-                                      className="flex-1 h-9 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] px-2.5 text-xs font-medium text-slate-800 focus:border-indigo-600 cursor-pointer"
+                                      className="flex-1 h-9 rounded-xl bg-zinc-100/80 border border-transparent px-2.5 text-xs font-medium text-zinc-800 focus:bg-white focus:border-zinc-900 cursor-pointer"
                                     >
                                       <option value="open">To check</option>
                                       <option value="accepted">Looks fine to me</option>
@@ -1548,7 +1603,7 @@ export default function App() {
                                       type="button"
                                       disabled={savingId === f.id}
                                       onClick={() => handleSaveTriage(f)}
-                                      className="h-9 px-3.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 text-xs font-semibold text-white cursor-pointer disabled:text-slate-500 transition-colors"
+                                      className="h-9 px-3.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 disabled:bg-zinc-200 text-xs font-semibold text-white cursor-pointer disabled:text-zinc-500 transition-colors"
                                     >
                                       {savingId === f.id ? 'Saving…' : 'Save'}
                                     </button>
@@ -1565,7 +1620,7 @@ export default function App() {
                                       }))
                                     }
                                     placeholder="Add a reminder note…"
-                                    className="w-full h-9 rounded-xl bg-[#f5f6fb] border border-[var(--color-border)] focus:bg-white focus:border-indigo-600 px-3 text-xs text-slate-900 placeholder:text-slate-500"
+                                    className="w-full h-9 rounded-xl bg-zinc-100/80 border border-transparent focus:bg-white focus:border-zinc-900 px-3 text-xs text-zinc-950 placeholder:text-zinc-500"
                                   />
                                 </div>
                               </div>
@@ -1582,11 +1637,11 @@ export default function App() {
             {!scanning && !active && history.length > 0 && (
               <section className="space-y-4 pt-2">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-slate-900">Recent lookups</h2>
+                  <h2 className="text-base font-bold tracking-[-0.015em] text-zinc-950">Recent lookups</h2>
                   <button
                     type="button"
                     onClick={() => setNav('history')}
-                    className="text-xs font-semibold text-indigo-700 hover:text-indigo-800 cursor-pointer"
+                    className="text-xs font-semibold text-zinc-700 hover:text-zinc-950 underline underline-offset-2 cursor-pointer"
                   >
                     See all saved history
                   </button>
@@ -1633,10 +1688,10 @@ export default function App() {
         {nav === 'history' && (
           <section className="space-y-6">
             <div className="space-y-1.5">
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-[-0.025em] text-zinc-950 text-balance">
                 My saved history
               </h1>
-              <p className="text-sm text-slate-600">
+              <p className="text-sm text-zinc-600">
                 {storageBackend === 'postgres'
                   ? 'Every lookup you run is saved privately in your PostgreSQL database.'
                   : 'Every lookup you run is saved privately on this device so you can check back anytime.'}
@@ -1662,14 +1717,14 @@ export default function App() {
 
       <nav
         aria-label="Mobile navigation"
-        className="no-print sm:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-[var(--color-border)] grid grid-cols-4 items-center px-2"
+        className="no-print sm:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/90 backdrop-blur-xl border-t border-black/[0.08] grid grid-cols-4 items-center px-2"
       >
         <button
           type="button"
           aria-current={nav === 'scanner' ? 'page' : undefined}
           onClick={() => setNav('scanner')}
           className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
-            nav === 'scanner' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+            nav === 'scanner' ? 'text-zinc-950 font-semibold' : 'text-zinc-500'
           }`}
         >
           <Search className="h-5 w-5" aria-hidden="true" />
@@ -1680,7 +1735,7 @@ export default function App() {
           aria-current={nav === 'wayback' ? 'page' : undefined}
           onClick={() => setNav('wayback')}
           className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
-            nav === 'wayback' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+            nav === 'wayback' ? 'text-zinc-950 font-semibold' : 'text-zinc-500'
           }`}
         >
           <Archive className="h-5 w-5" aria-hidden="true" />
@@ -1694,7 +1749,7 @@ export default function App() {
             loadAiMeta();
           }}
           className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
-            nav === 'ai' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+            nav === 'ai' ? 'text-zinc-950 font-semibold' : 'text-zinc-500'
           }`}
         >
           <Sparkles className="h-5 w-5" aria-hidden="true" />
@@ -1708,13 +1763,20 @@ export default function App() {
             loadHistory();
           }}
           className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl cursor-pointer transition-colors ${
-            nav === 'history' ? 'text-indigo-700 font-semibold' : 'text-slate-600'
+            nav === 'history' ? 'text-zinc-950 font-semibold' : 'text-zinc-500'
           }`}
         >
           <History className="h-5 w-5" aria-hidden="true" />
           <span className="text-[11px] leading-tight whitespace-nowrap">History</span>
         </button>
       </nav>
+
+      <SetupGuideModal
+        open={showSetupModal}
+        aiConfig={aiConfig}
+        onAiConfigChange={(next) => setAiConfig(next)}
+        onFinish={handleFinishSetup}
+      />
 
       {active && (
         <article className="print-only max-w-4xl mx-auto p-6 text-slate-900 bg-white space-y-5 text-xs">

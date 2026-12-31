@@ -13,18 +13,18 @@ const NODE_STROKE: Record<ScanGraphNode['severity'], string> = {
   high: '#d97706',
   medium: '#f59e0b',
   low: '#0284c7',
-  info: '#4338ca',
+  info: '#2563eb',
 };
 
 const NODE_FILL: Record<ScanGraphNode['kind'], string> = {
-  target: '#e0e7ff',
+  target: '#eff6ff',
   dns: '#ffffff',
   mail: '#f0fdf4',
-  tls: '#eef2ff',
+  tls: '#f4f4f5',
   http: '#f0f9ff',
   policy: '#fefce8',
   profile: '#ecfdf5',
-  other: '#f5f6fb',
+  other: '#f4f4f5',
 };
 
 const LEGEND: Array<{ kind: ScanGraphNode['kind']; label: string }> = [
@@ -44,9 +44,9 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
   const pivotTarget = selected && getPivotTarget ? getPivotTarget(selected) : null;
 
   return (
-    <div className="rounded-2xl border border-[var(--color-border)] bg-white p-5 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-        <span className="font-semibold text-slate-700 tabular-nums">
+    <div className="rounded-2xl border border-black/[0.08] bg-white p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-600">
+        <span className="font-semibold text-zinc-800 tabular-nums">
           {graph.nodes.length} clues · {graph.edges.length} connections
         </span>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
@@ -54,7 +54,7 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
             <span key={item.kind} className="inline-flex items-center gap-1.5">
               <span
                 aria-hidden="true"
-                className="inline-block w-3 h-3 rounded-sm border border-slate-300"
+                className="inline-block w-3 h-3 rounded-sm border border-zinc-300"
                 style={{ backgroundColor: NODE_FILL[item.kind] }}
               />
               {item.label}
@@ -64,7 +64,7 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-5 items-start">
-        <div className="lg:col-span-3 rounded-xl border border-[var(--color-border)] bg-[#f5f6fb] overflow-hidden">
+        <div className="lg:col-span-3 rounded-xl border border-black/[0.08] bg-zinc-50 overflow-hidden">
           <svg
             viewBox="0 0 960 560"
             className="w-full h-auto block"
@@ -122,7 +122,7 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
                       height={height + 8}
                       rx={10}
                       fill="none"
-                      stroke="#4338ca"
+                      stroke="#2563eb"
                       strokeWidth={2}
                     />
                   )}
@@ -130,12 +130,12 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
                     width={width}
                     height={height}
                     rx={8}
-                    fill={node.status === 'unknown' ? '#f1f5f9' : NODE_FILL[node.kind]}
+                    fill={node.status === 'unknown' ? '#f4f4f5' : NODE_FILL[node.kind]}
                     stroke={
                       isSelected
-                        ? '#0f172a'
+                        ? '#09090b'
                         : node.status === 'unknown'
-                          ? '#94a3b8'
+                          ? '#a1a1aa'
                           : NODE_STROKE[node.severity]
                     }
                     strokeWidth={isSelected ? 2.25 : 1.5}
@@ -145,9 +145,9 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
                     x={width / 2}
                     y={isRoot ? 23 : 18}
                     textAnchor="middle"
-                    fill="#0f172a"
+                    fill="#09090b"
                     fontSize={isRoot ? 12 : 10.5}
-                    fontFamily="Plus Jakarta Sans, sans-serif"
+                    fontFamily="DM Sans, sans-serif"
                     fontWeight={isRoot ? 700 : 600}
                   >
                     {node.label.length > 20 ? `${node.label.slice(0, 17)}…` : node.label}
@@ -156,7 +156,7 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
                     x={width / 2}
                     y={isRoot ? 40 : 33}
                     textAnchor="middle"
-                    fill="#475569"
+                    fill="#52525b"
                     fontSize={9}
                     fontFamily="JetBrains Mono, ui-monospace, monospace"
                   >
@@ -168,21 +168,21 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
           </svg>
         </div>
 
-        <aside className="border-t lg:border-t-0 lg:border-l border-[var(--color-border)] pt-4 lg:pt-0 lg:pl-5 text-xs space-y-3">
-          <h4 className="text-sm font-bold text-slate-900">Selected clue</h4>
+        <aside className="border-t lg:border-t-0 lg:border-l border-black/[0.08] pt-4 lg:pt-0 lg:pl-5 text-xs space-y-3">
+          <h4 className="font-display text-sm font-semibold text-zinc-950">Selected clue</h4>
           {selected ? (
             <dl className="space-y-3">
               <div>
-                <dt className="text-slate-500">Title</dt>
-                <dd className="text-slate-900 font-medium wrap-anywhere mt-0.5">{selected.label}</dd>
+                <dt className="text-zinc-500">Title</dt>
+                <dd className="text-zinc-950 font-medium wrap-anywhere mt-0.5">{selected.label}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">Detail</dt>
-                <dd className="text-slate-700 font-mono wrap-anywhere mt-0.5">{selected.sublabel}</dd>
+                <dt className="text-zinc-500">Detail</dt>
+                <dd className="text-zinc-700 font-mono wrap-anywhere mt-0.5">{selected.sublabel}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">Source</dt>
-                <dd className="text-slate-700 wrap-anywhere mt-0.5">{selected.source}</dd>
+                <dt className="text-zinc-500">Source</dt>
+                <dd className="text-zinc-700 wrap-anywhere mt-0.5">{selected.source}</dd>
               </div>
               {selected.url && (
                 <div>
@@ -190,30 +190,30 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
                     href={selected.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-indigo-700 hover:text-indigo-800 font-semibold underline underline-offset-2"
+                    className="inline-flex items-center gap-1.5 text-blue-600 hover:text-blue-700 font-semibold underline underline-offset-2"
                   >
                     Open website link <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   </a>
                 </div>
               )}
               {pivotTarget && onPivot && (
-                <div className="pt-3 border-t border-[var(--color-border)] space-y-2.5">
-                  <div className="text-xs text-slate-600">
+                <div className="pt-3 border-t border-black/[0.08] space-y-2.5">
+                  <div className="text-xs text-zinc-600">
                     What&apos;s next? Look up{' '}
-                    <span className="font-mono font-medium text-slate-900 wrap-anywhere">{pivotTarget}</span>
+                    <span className="font-mono font-medium text-zinc-950 wrap-anywhere">{pivotTarget}</span>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       onClick={() => onPivot(pivotTarget, 'passive')}
-                      className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--color-border)] bg-white hover:border-indigo-600 text-slate-800 cursor-pointer transition-colors"
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium border border-black/[0.08] bg-white hover:border-zinc-400 text-zinc-800 cursor-pointer transition-colors"
                     >
                       Look this up too
                     </button>
                     <button
                       type="button"
                       onClick={() => onPivot(pivotTarget, 'ai')}
-                      className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white cursor-pointer transition-colors"
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold bg-zinc-950 hover:bg-zinc-800 text-white cursor-pointer transition-colors"
                     >
                       Ask AI Sidekick
                     </button>
@@ -222,7 +222,7 @@ export function ScanGraphView({ graph, getPivotTarget, onPivot }: ScanGraphViewP
               )}
             </dl>
           ) : (
-            <p className="text-slate-600">Click any box on the map to read what it means.</p>
+            <p className="text-zinc-600">Click any box on the map to read what it means.</p>
           )}
         </aside>
       </div>
